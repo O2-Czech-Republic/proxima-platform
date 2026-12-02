@@ -54,6 +54,15 @@ public interface ClientTransactionManager extends AutoCloseable, TransactionMana
   CompletableFuture<Response> commit(String transactionId, Collection<StreamElement> outputs);
 
   /**
+   * Verify that the transaction inputs are still up-to-date without committing outputs. If a
+   * conflict is detected, the transaction is aborted; otherwise it remains open.
+   *
+   * @param transactionId ID of the transaction
+   * @return asynchronous response
+   */
+  CompletableFuture<Response> tryCommit(String transactionId);
+
+  /**
    * Rollback transaction with given ID.
    *
    * @param transactionId ID of the transaction to rollback.

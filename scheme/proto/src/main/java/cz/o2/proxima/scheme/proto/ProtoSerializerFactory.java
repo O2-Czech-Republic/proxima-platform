@@ -499,6 +499,8 @@ public class ProtoSerializerFactory implements ValueSerializerFactory {
           return Request.Flags.UPDATE;
         case ROLLBACK:
           return Request.Flags.ROLLBACK;
+        case TRY_COMMIT:
+          return Request.Flags.TRY_COMMIT;
         default:
           throw new IllegalArgumentException("Unknown flags: " + flags);
       }
@@ -550,6 +552,8 @@ public class ProtoSerializerFactory implements ValueSerializerFactory {
           return Transactions.Flags.UPDATE;
         case ROLLBACK:
           return Transactions.Flags.ROLLBACK;
+        case TRY_COMMIT:
+          return Transactions.Flags.TRY_COMMIT;
         default:
           throw new IllegalArgumentException("Unknown flags: " + flags);
       }

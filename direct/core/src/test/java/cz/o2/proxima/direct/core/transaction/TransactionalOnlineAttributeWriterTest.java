@@ -38,6 +38,7 @@ import cz.o2.proxima.direct.core.randomaccess.KeyValue;
 import cz.o2.proxima.direct.core.transaction.TransactionalOnlineAttributeWriter.Transaction;
 import cz.o2.proxima.direct.core.transaction.TransactionalOnlineAttributeWriter.TransactionAware;
 import cz.o2.proxima.direct.core.transaction.TransactionalOnlineAttributeWriter.TransactionRejectedException;
+import cz.o2.proxima.direct.core.transaction.TransactionalOnlineAttributeWriter.TransactionRejectedRuntimeException;
 import cz.o2.proxima.direct.core.view.CachedView;
 import cz.o2.proxima.typesafe.config.ConfigFactory;
 import java.util.ArrayDeque;
@@ -53,6 +54,9 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -61,6 +65,9 @@ public class TransactionalOnlineAttributeWriterTest {
 
   public static class TransactionAwareUserGatewayIndex extends UserGatewayIndex
       implements TransactionAware<TransactionAwareUserGatewayIndex>, Cloneable {
+
+    private static final AtomicReference<Supplier<RuntimeException>> TO_THROW =
+        new AtomicReference<>();
 
     private transient Transaction transaction;
 
@@ -80,6 +87,10 @@ public class TransactionalOnlineAttributeWriterTest {
     @Override
     public int apply(StreamElement input, Collector<StreamElement> collector) {
       Objects.requireNonNull(currentTransaction());
+      Supplier<RuntimeException> supplier = TO_THROW.get();
+      if (supplier != null) {
+        throw supplier.get();
+      }
       return super.apply(input, collector);
     }
   }
@@ -100,12 +111,15 @@ public class TransactionalOnlineAttributeWriterTest {
   private final AttributeDescriptor<byte[]> userGateways = user.getAttribute("gateway.*");
   private final AttributeDescriptor<byte[]> gatewayUsers = gateway.getAttribute("user.*");
   private final Deque<Response> toReturn = new ArrayDeque<>(100);
+  private final List<Request> receivedRequests = Collections.synchronizedList(new ArrayList<>());
 
   private ServerTransactionManager manager;
 
   @Before
   public void setUp() {
     toReturn.clear();
+    receivedRequests.clear();
+    TransactionAwareUserGatewayIndex.TO_THROW.set(null);
     manager = direct.getServerTransactionManager();
     runObservations(
         manager,
@@ -115,6 +129,7 @@ public class TransactionalOnlineAttributeWriterTest {
           if (ingest.getAttributeDescriptor().equals(manager.getRequestDesc())) {
             String responseId = manager.getRequestDesc().extractSuffix(ingest.getAttribute());
             Request request = Optionals.get(manager.getRequestDesc().valueOf(ingest));
+            receivedRequests.add(request);
             Response response = Optional.ofNullable(toReturn.poll()).orElse(Response.empty());
             State state = manager.getCurrentState(transactionId);
             if (response.getFlags() == Response.Flags.OPEN) {
@@ -136,6 +151,7 @@ public class TransactionalOnlineAttributeWriterTest {
 
   @After
   public void tearDown() {
+    TransactionAwareUserGatewayIndex.TO_THROW.set(null);
     manager.close();
     direct.close();
   }
@@ -505,6 +521,313 @@ public class TransactionalOnlineAttributeWriterTest {
       assertEquals(stamp, res.get(0).getStamp());
       assertEquals(attrs.get((i + 1) % 2).toAttributePrefix() + "key", res.get(0).getAttribute());
     }
+  }
+
+  @Test(timeout = 10_000)
+  public void testTransactionTryCommitUpToDateThenCommit() throws Exception {
+    CachedView view = Optionals.get(direct.getCachedView(status));
+    view.assign(view.getPartitions());
+    TransactionalOnlineAttributeWriter writer =
+        Optionals.get(direct.getWriter(status)).transactional();
+    long stamp = 123456789000L;
+    toReturn.add(Response.forRequest(anyRequest()).open(1L, stamp));
+    toReturn.add(Response.forRequest(anyRequest()).updated());
+    toReturn.add(Response.forRequest(anyRequest()).committed());
+    KeyAttribute ka = KeyAttributes.ofAttributeDescriptor(gateway, "key", status, 1L);
+    CountDownLatch latch = new CountDownLatch(1);
+    try (Transaction t = writer.begin()) {
+      // no-op when UNKNOWN
+      t.tryCommit();
+      t.update(Collections.singletonList(ka));
+      // verifies up-to-date without committing
+      t.tryCommit();
+      assertEquals(State.Flags.OPEN, t.getState());
+      t.commitWrite(
+          Collections.singletonList(
+              StreamElement.upsert(
+                  gateway,
+                  status,
+                  UUID.randomUUID().toString(),
+                  "key",
+                  status.getName(),
+                  System.currentTimeMillis(),
+                  new byte[] {1, 2, 3})),
+          (succ, exc) -> {
+            assertTrue(succ);
+            assertNull(exc);
+            latch.countDown();
+          });
+    }
+    latch.await();
+    assertEquals(
+        Arrays.asList(Request.Flags.OPEN, Request.Flags.TRY_COMMIT, Request.Flags.COMMIT),
+        receivedRequests.stream().map(Request::getFlags).collect(Collectors.toList()));
+    assertTrue(view.get("key", status).isPresent());
+  }
+
+  @Test(timeout = 10_000)
+  public void testTransactionTryCommitRejected() {
+    TransactionalOnlineAttributeWriter writer =
+        Optionals.get(direct.getWriter(status)).transactional();
+    toReturn.add(Response.forRequest(anyRequest()).open(1L, 123456789000L));
+    toReturn.add(Response.forRequest(anyRequest()).aborted());
+    KeyAttribute ka = KeyAttributes.ofAttributeDescriptor(gateway, "key", status, 1L);
+    try (Transaction t = writer.begin()) {
+      t.update(Collections.singletonList(ka));
+      TransactionRejectedException ex =
+          assertThrows(TransactionRejectedException.class, t::tryCommit);
+      assertEquals(Flags.ABORTED, ex.getResponseFlags());
+      assertEquals(State.Flags.ABORTED, t.getState());
+    }
+    // no ROLLBACK sent because transaction was already ABORTED by TRY_COMMIT
+    assertEquals(
+        Arrays.asList(Request.Flags.OPEN, Request.Flags.TRY_COMMIT),
+        receivedRequests.stream().map(Request::getFlags).collect(Collectors.toList()));
+  }
+
+  @Test(timeout = 10_000)
+  public void testRunCommitSuccess() throws Exception {
+    CachedView view = Optionals.get(direct.getCachedView(status));
+    view.assign(view.getPartitions());
+    TransactionalOnlineAttributeWriter writer =
+        Optionals.get(direct.getWriter(status)).transactional();
+    long stamp = 123456789000L;
+    toReturn.add(Response.forRequest(anyRequest()).open(1L, stamp));
+    toReturn.add(Response.forRequest(anyRequest()).committed());
+    KeyAttribute ka = KeyAttributes.ofAttributeDescriptor(gateway, "key", status, 1L);
+
+    String res =
+        writer.call(
+            t -> {
+              t.update(Collections.singletonList(ka));
+              t.write(
+                  StreamElement.upsert(
+                      gateway,
+                      status,
+                      UUID.randomUUID().toString(),
+                      "key",
+                      status.getName(),
+                      System.currentTimeMillis(),
+                      new byte[] {1, 2, 3}));
+              return "ok";
+            });
+    assertEquals("ok", res);
+    assertTrue(view.get("key", status).isPresent());
+  }
+
+  @Test(timeout = 10_000)
+  public void testRunRuntimeExceptionWhenUpToDateRethrowsOriginal() {
+    CachedView view = Optionals.get(direct.getCachedView(status));
+    view.assign(view.getPartitions());
+    TransactionalOnlineAttributeWriter writer =
+        Optionals.get(direct.getWriter(status)).transactional();
+    toReturn.add(Response.forRequest(anyRequest()).open(1L, 123456789000L));
+    toReturn.add(Response.forRequest(anyRequest()).updated());
+    toReturn.add(Response.forRequest(anyRequest()).aborted());
+    KeyAttribute ka = KeyAttributes.ofAttributeDescriptor(gateway, "key", status, 1L);
+
+    IllegalStateException expected = new IllegalStateException("precondition failed");
+    IllegalStateException thrown =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                writer.run(
+                    t -> {
+                      t.update(Collections.singletonList(ka));
+                      t.write(
+                          StreamElement.upsert(
+                              gateway,
+                              status,
+                              UUID.randomUUID().toString(),
+                              "key",
+                              status.getName(),
+                              System.currentTimeMillis(),
+                              new byte[] {1, 2, 3}));
+                      throw expected;
+                    }));
+    assertSame(expected, thrown);
+    // outputs must not be committed
+    assertFalse(view.get("key", status).isPresent());
+    assertEquals(
+        Arrays.asList(Request.Flags.OPEN, Request.Flags.TRY_COMMIT, Request.Flags.ROLLBACK),
+        receivedRequests.stream().map(Request::getFlags).collect(Collectors.toList()));
+  }
+
+  @Test(timeout = 10_000)
+  public void testRunRuntimeExceptionWhenStaleThrowsRejected() {
+    CachedView view = Optionals.get(direct.getCachedView(status));
+    view.assign(view.getPartitions());
+    TransactionalOnlineAttributeWriter writer =
+        Optionals.get(direct.getWriter(status)).transactional();
+    toReturn.add(Response.forRequest(anyRequest()).open(1L, 123456789000L));
+    toReturn.add(Response.forRequest(anyRequest()).aborted());
+    KeyAttribute ka = KeyAttributes.ofAttributeDescriptor(gateway, "key", status, 1L);
+
+    TransactionRejectedException thrown =
+        assertThrows(
+            TransactionRejectedException.class,
+            () ->
+                writer.run(
+                    t -> {
+                      t.update(Collections.singletonList(ka));
+                      t.write(
+                          StreamElement.upsert(
+                              gateway,
+                              status,
+                              UUID.randomUUID().toString(),
+                              "key",
+                              status.getName(),
+                              System.currentTimeMillis(),
+                              new byte[] {1, 2, 3}));
+                      throw new IllegalStateException("stale precondition failure");
+                    }));
+    assertEquals(Flags.ABORTED, thrown.getResponseFlags());
+    assertFalse(view.get("key", status).isPresent());
+    assertEquals(
+        Arrays.asList(Request.Flags.OPEN, Request.Flags.TRY_COMMIT),
+        receivedRequests.stream().map(Request::getFlags).collect(Collectors.toList()));
+  }
+
+  @Test(timeout = 10_000)
+  public void testRunRuntimeExceptionWhenAlreadyAbortedThrowsRejected() {
+    TransactionalOnlineAttributeWriter writer =
+        Optionals.get(direct.getWriter(status)).transactional();
+    toReturn.add(Response.forRequest(anyRequest()).aborted());
+    KeyAttribute ka = KeyAttributes.ofAttributeDescriptor(gateway, "key", status, 1L);
+
+    TransactionRejectedException thrown =
+        assertThrows(
+            TransactionRejectedException.class,
+            () ->
+                writer.run(
+                    t -> {
+                      t.update(Collections.singletonList(ka));
+                      // wait for OPEN response (ABORTED) to arrive before throwing
+                      t.sync();
+                      assertEquals(State.Flags.ABORTED, t.getState());
+                      throw new IllegalStateException("precondition failed on aborted tx");
+                    }));
+    assertEquals(Flags.ABORTED, thrown.getResponseFlags());
+    assertEquals(
+        Collections.singletonList(Request.Flags.OPEN),
+        receivedRequests.stream().map(Request::getFlags).collect(Collectors.toList()));
+  }
+
+  @Test(timeout = 10_000)
+  public void testRunRuntimeExceptionWhenUnknownSkipsTryCommit() {
+    TransactionalOnlineAttributeWriter writer =
+        Optionals.get(direct.getWriter(status)).transactional();
+    IllegalArgumentException expected = new IllegalArgumentException("invalid arg");
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                writer.run(
+                    t -> {
+                      throw expected;
+                    }));
+    assertSame(expected, thrown);
+    assertTrue(receivedRequests.isEmpty());
+  }
+
+  @Test(timeout = 10_000)
+  public void testRunUnwrapsTransactionRejectedRuntimeException() {
+    TransactionalOnlineAttributeWriter writer =
+        Optionals.get(direct.getWriter(status)).transactional();
+    TransactionRejectedException inner = new TransactionRejectedException("tx", Flags.ABORTED);
+    TransactionRejectedException thrown =
+        assertThrows(
+            TransactionRejectedException.class,
+            () ->
+                writer.run(
+                    t -> {
+                      throw new TransactionRejectedRuntimeException(inner);
+                    }));
+    assertSame(inner, thrown);
+    assertTrue(receivedRequests.isEmpty());
+  }
+
+  @Test(timeout = 10_000)
+  public void testTransformThrowsTransactionRejectedRuntimeExceptionUnwrapped()
+      throws InterruptedException {
+    OnlineAttributeWriter writer = Optionals.get(direct.getWriter(userGateways));
+    TransactionRejectedException inner = new TransactionRejectedException("tx", Flags.ABORTED);
+    TransactionAwareUserGatewayIndex.TO_THROW.set(
+        () -> new TransactionRejectedRuntimeException(inner));
+    toReturn.add(Response.forRequest(anyRequest()).open(1L, 1234567890000L));
+    BlockingQueue<Throwable> err = new ArrayBlockingQueue<>(1);
+    writer.write(
+        StreamElement.upsert(
+            user,
+            userGateways,
+            UUID.randomUUID().toString(),
+            "key",
+            userGateways.toAttributePrefix() + "other",
+            System.currentTimeMillis(),
+            new byte[] {1, 2, 3}),
+        (succ, exc) -> {
+          assertFalse(succ);
+          err.add(exc);
+        });
+    assertSame(inner, err.take());
+    assertEquals(
+        Collections.singletonList(Request.Flags.OPEN),
+        receivedRequests.stream().map(Request::getFlags).collect(Collectors.toList()));
+  }
+
+  @Test(timeout = 10_000)
+  public void testTransformThrowsRuntimeExceptionUpToDateVsStale() throws InterruptedException {
+    OnlineAttributeWriter writer = Optionals.get(direct.getWriter(userGateways));
+    IllegalStateException expected = new IllegalStateException("transform precondition failed");
+    TransactionAwareUserGatewayIndex.TO_THROW.set(() -> expected);
+
+    // Up-to-date: OPEN -> TRY_COMMIT (UPDATED) -> ROLLBACK (ABORTED) -> original RuntimeException
+    toReturn.add(Response.forRequest(anyRequest()).open(1L, 1234567890000L));
+    toReturn.add(Response.forRequest(anyRequest()).updated());
+    toReturn.add(Response.forRequest(anyRequest()).aborted());
+    BlockingQueue<Throwable> err = new ArrayBlockingQueue<>(1);
+    writer.write(
+        StreamElement.upsert(
+            user,
+            userGateways,
+            UUID.randomUUID().toString(),
+            "key",
+            userGateways.toAttributePrefix() + "other",
+            System.currentTimeMillis(),
+            new byte[] {1, 2, 3}),
+        (succ, exc) -> {
+          assertFalse(succ);
+          err.add(exc);
+        });
+    assertSame(expected, err.take());
+    assertEquals(
+        Arrays.asList(Request.Flags.OPEN, Request.Flags.TRY_COMMIT, Request.Flags.ROLLBACK),
+        receivedRequests.stream().map(Request::getFlags).collect(Collectors.toList()));
+
+    // Stale: OPEN -> TRY_COMMIT (ABORTED) -> TransactionRejectedException
+    receivedRequests.clear();
+    toReturn.add(Response.forRequest(anyRequest()).open(2L, 1234567890000L));
+    toReturn.add(Response.forRequest(anyRequest()).aborted());
+    writer.write(
+        StreamElement.upsert(
+            user,
+            userGateways,
+            UUID.randomUUID().toString(),
+            "key",
+            userGateways.toAttributePrefix() + "other",
+            System.currentTimeMillis(),
+            new byte[] {1, 2, 3}),
+        (succ, exc) -> {
+          assertFalse(succ);
+          err.add(exc);
+        });
+    Throwable staleErr = err.take();
+    assertTrue(
+        "Expected TransactionRejectedException, got " + staleErr,
+        staleErr instanceof TransactionRejectedException);
+    assertEquals(
+        Arrays.asList(Request.Flags.OPEN, Request.Flags.TRY_COMMIT),
+        receivedRequests.stream().map(Request::getFlags).collect(Collectors.toList()));
   }
 
   private Request anyRequest() {

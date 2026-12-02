@@ -222,6 +222,7 @@ public class ProtoSerializerFactoryTest {
             Pair.of(newRequest(keyAttributeSingleWildcard, Request.Flags.UPDATE), request),
             Pair.of(newRequest(wildcardQuery, Request.Flags.OPEN), request),
             Pair.of(newRequest(Request.Flags.ROLLBACK), request),
+            Pair.of(newRequest(Request.Flags.TRY_COMMIT), request),
             Pair.of(Response.forRequest(someRequest).open(1L, now), response),
             Pair.of(Response.forRequest(someRequest).updated(), response),
             Pair.of(Response.forRequest(someRequest).committed(), response),

@@ -921,6 +921,92 @@ public class TransactionLogObserverTest {
     assertTrue(outputs.stream().noneMatch(result::contains));
   }
 
+  @Test(timeout = 10000)
+  public void testTryCommitUpToDateThenRollbackAndReopen() throws InterruptedException {
+    createObserver();
+    try (ClientTransactionManager clientManager = direct.getClientTransactionManager()) {
+      String transactionId = UUID.randomUUID().toString();
+      BlockingQueue<Response> responseQueue = new ArrayBlockingQueue<>(5);
+      List<KeyAttribute> inputs =
+          Collections.singletonList(
+              KeyAttributes.ofAttributeDescriptor(user, "user", userGateways, 1L, "1"));
+      clientManager.begin(transactionId, inputs).thenAccept(responseQueue::add);
+      Response openResponse = responseQueue.take();
+      assertEquals(Response.Flags.OPEN, openResponse.getFlags());
+
+      clientManager.tryCommit(transactionId).thenAccept(responseQueue::add);
+      Response tryCommitResponse = responseQueue.take();
+      assertEquals(Response.Flags.UPDATED, tryCommitResponse.getFlags());
+      assertEquals(
+          State.Flags.OPEN, observer.getRawManager().getCurrentState(transactionId).getFlags());
+
+      // rollback leaves transaction ABORTED so the same transactionId can be reopened
+      clientManager.rollback(transactionId).thenAccept(responseQueue::add);
+      assertEquals(Response.Flags.ABORTED, responseQueue.take().getFlags());
+      assertEquals(
+          State.Flags.ABORTED, observer.getRawManager().getCurrentState(transactionId).getFlags());
+
+      clientManager.begin(transactionId, inputs).thenAccept(responseQueue::add);
+      Response reopenResponse = responseQueue.take();
+      assertEquals(Response.Flags.OPEN, reopenResponse.getFlags());
+
+      // TRY_COMMIT followed by actual COMMIT also succeeds
+      clientManager.tryCommit(transactionId).thenAccept(responseQueue::add);
+      assertEquals(Response.Flags.UPDATED, responseQueue.take().getFlags());
+      clientManager
+          .commit(
+              transactionId,
+              Collections.singletonList(
+                  userGateways.upsert(
+                      reopenResponse.getSeqId(),
+                      "user",
+                      "1",
+                      reopenResponse.getStamp(),
+                      new byte[] {})))
+          .thenAccept(responseQueue::add);
+      assertEquals(Response.Flags.COMMITTED, responseQueue.take().getFlags());
+
+      // TRY_COMMIT on already COMMITTED transaction returns DUPLICATE
+      clientManager.tryCommit(transactionId).thenAccept(responseQueue::add);
+      assertEquals(Response.Flags.DUPLICATE, responseQueue.take().getFlags());
+    }
+  }
+
+  @Test(timeout = 10000)
+  public void testTryCommitConflictAbortsTransaction() throws InterruptedException {
+    createObserver();
+    try (ClientTransactionManager clientManager = direct.getClientTransactionManager()) {
+      String t1 = UUID.randomUUID().toString();
+      String t2 = UUID.randomUUID().toString();
+      List<KeyAttribute> inputs =
+          Collections.singletonList(
+              KeyAttributes.ofAttributeDescriptor(user, "user", userGateways, 1L, "1"));
+
+      BlockingQueue<Response> responseQueue = new ArrayBlockingQueue<>(5);
+      clientManager.begin(t1, inputs).thenAccept(responseQueue::add);
+      Response t1Open = responseQueue.take();
+      clientManager.begin(t2, inputs).thenAccept(responseQueue::add);
+      Response t2Open = responseQueue.take();
+      assertEquals(Response.Flags.OPEN, t1Open.getFlags());
+      assertEquals(Response.Flags.OPEN, t2Open.getFlags());
+
+      // commit t1 so t2's read becomes stale
+      clientManager
+          .commit(
+              t1,
+              Collections.singletonList(
+                  userGateways.upsert(
+                      t1Open.getSeqId(), "user", "1", t1Open.getStamp(), new byte[] {})))
+          .thenAccept(responseQueue::add);
+      assertEquals(Response.Flags.COMMITTED, responseQueue.take().getFlags());
+
+      // TRY_COMMIT on t2 detects the stale read and aborts t2
+      clientManager.tryCommit(t2).thenAccept(responseQueue::add);
+      assertEquals(Response.Flags.ABORTED, responseQueue.take().getFlags());
+      assertEquals(State.Flags.ABORTED, observer.getRawManager().getCurrentState(t2).getFlags());
+    }
+  }
+
   static class WithTransactionTimeout implements TransactionLogObserverFactory {
 
     private final long timeout;

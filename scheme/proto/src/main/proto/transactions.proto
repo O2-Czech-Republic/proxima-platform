@@ -45,6 +45,7 @@ enum Flags {
   DUPLICATE = 4;
   UPDATE = 5;
   ROLLBACK = 6;
+  TRY_COMMIT = 7;
 }
 
 message ProtoRequest {

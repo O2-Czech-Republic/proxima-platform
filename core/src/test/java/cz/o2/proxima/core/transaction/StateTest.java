@@ -65,4 +65,17 @@ public class StateTest {
     assertEquals(5L, aborted.getSequentialId());
     assertEquals(1234567890000L, s.getStamp());
   }
+
+  @Test
+  public void testTryCommitRequestValidation() {
+    Request valid = Request.builder().flags(Request.Flags.TRY_COMMIT).build();
+    assertEquals(Request.Flags.TRY_COMMIT, valid.getFlags());
+    assertTrue(valid.getOutputs().isEmpty());
+
+    List<StreamElement> outputs =
+        Collections.singletonList(device.upsert(1L, "key", "1", 1L, new byte[] {}));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> Request.builder().flags(Request.Flags.TRY_COMMIT).outputs(outputs).build());
+  }
 }

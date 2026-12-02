@@ -40,7 +40,8 @@ public class Request implements Serializable {
     OPEN,
     UPDATE,
     ROLLBACK,
-    COMMIT
+    COMMIT,
+    TRY_COMMIT
   }
 
   private final List<KeyAttribute> inputAttributes;
@@ -67,6 +68,12 @@ public class Request implements Serializable {
         (flags != Flags.UPDATE && flags != Flags.OPEN) || !this.inputAttributes.isEmpty(),
         "Input attributes have to be non-empty wth flags %s.",
         flags);
+
+    Preconditions.checkArgument(
+        flags != Flags.TRY_COMMIT || this.outputs.isEmpty(),
+        "Outputs must be empty with flags %s, got %s.",
+        flags,
+        outputs);
 
     Preconditions.checkArgument(
         this.outputs.stream().allMatch(el -> el.getSequentialId() > 0),

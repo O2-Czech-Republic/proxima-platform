@@ -214,6 +214,15 @@ public class TransactionResourceManager
           .thenCompose(ign -> res);
     }
 
+    public CompletableFuture<Response> tryCommit() {
+      String request = "tryCommit." + (requestId++);
+      log.debug("Try-committing transaction {} using {}", transactionId, request);
+      CompletableFuture<Response> res =
+          requestFutures.compute(request, (k, v) -> new CompletableFuture<>());
+      return sendRequest(Request.builder().flags(Request.Flags.TRY_COMMIT).build(), request)
+          .thenCompose(ign -> res);
+    }
+
     public CompletableFuture<Response> update(List<KeyAttribute> addedAttributes) {
       if (addedAttributes.isEmpty()) {
         return CompletableFuture.completedFuture(Response.empty().updated());
@@ -787,6 +796,14 @@ public class TransactionResourceManager
     Preconditions.checkArgument(
         cachedTransaction != null, "Transaction %s is not open", transactionId);
     return cachedTransaction.commit(outputs);
+  }
+
+  @Override
+  public CompletableFuture<Response> tryCommit(String transactionId) {
+    @Nullable CachedTransaction cachedTransaction = openTransactionMap.get(transactionId);
+    Preconditions.checkArgument(
+        cachedTransaction != null, "Transaction %s is not open", transactionId);
+    return cachedTransaction.tryCommit();
   }
 
   @Override

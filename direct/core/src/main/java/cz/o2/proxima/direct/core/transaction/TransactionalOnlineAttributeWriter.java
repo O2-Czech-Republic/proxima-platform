@@ -234,10 +234,17 @@ public class TransactionalOnlineAttributeWriter implements OnlineAttributeWriter
       }
       waitForInFlight()
           .thenCompose(ign -> runTransforms(outputs))
-          // need to wait for any requests added during possible transforms
-          .thenCompose(this::waitForInFlight)
-          .thenCompose(this::sendCommitRequest)
-          .thenCompose(this::handleCommitResponse)
+          .handle(Pair::of)
+          .thenCompose(
+              res -> {
+                if (res.getSecond() != null) {
+                  return handleTransformError(res.getSecond());
+                }
+                // need to wait for any requests added during possible transforms
+                return waitForInFlight(res.getFirst())
+                    .thenCompose(this::sendCommitRequest)
+                    .thenCompose(this::handleCommitResponse);
+              })
           .completeOnTimeout(
               false, manager.getCfg().getTransactionTimeoutMs(), TimeUnit.MILLISECONDS)
           .whenComplete(
@@ -254,6 +261,32 @@ public class TransactionalOnlineAttributeWriter implements OnlineAttributeWriter
                       false, new TransactionRejectedException(transactionId, Flags.ABORTED));
                 }
               });
+    }
+
+    private CompletableFuture<Boolean> handleTransformError(Throwable err) {
+      Throwable cause =
+          err instanceof CompletionException && err.getCause() != null ? err.getCause() : err;
+      if (cause instanceof TransactionRejectedException) {
+        return CompletableFuture.failedFuture(cause);
+      }
+      if (cause instanceof TransactionRejectedRuntimeException) {
+        return CompletableFuture.failedFuture((TransactionRejectedException) cause.getCause());
+      }
+      if (cause instanceof RuntimeException) {
+        return tryCommitAsync()
+            .thenCompose(ign -> rollback().handle((r, rollbackErr) -> null))
+            .thenCompose(ign -> CompletableFuture.failedFuture(cause));
+      }
+      if (state == State.Flags.OPEN) {
+        rollback();
+      }
+      return CompletableFuture.failedFuture(cause);
+    }
+
+    private CompletableFuture<Void> tryCommitAsync() {
+      return waitForInFlight()
+          .thenCompose(ign -> sendTryCommitRequest())
+          .thenCompose(this::handleTryCommitResponse);
     }
 
     private CompletableFuture<Collection<StreamElement>> waitForInFlight() {
@@ -299,6 +332,24 @@ public class TransactionalOnlineAttributeWriter implements OnlineAttributeWriter
       return manager.commit(transactionId, transformed);
     }
 
+    private CompletableFuture<Response> sendTryCommitRequest() {
+      synchronized (runningUpdates) {
+        Preconditions.checkState(
+            runningUpdates.stream().allMatch(CompletableFuture::isDone),
+            "Expected processed running updates, got %s",
+            runningUpdates);
+        runningUpdates.clear();
+      }
+      if (state != State.Flags.OPEN) {
+        if (state != State.Flags.COMMITTED) {
+          return CompletableFuture.completedFuture(Response.empty().aborted());
+        }
+        return CompletableFuture.completedFuture(Response.empty().duplicate(sequentialId));
+      }
+      log.debug("Sending try-commit request for transaction {}", transactionId);
+      return manager.tryCommit(transactionId);
+    }
+
     private CompletableFuture<Boolean> handleCommitResponse(Response response) {
       if (response.getFlags() != Flags.COMMITTED) {
         state = response.getFlags() == Flags.ABORTED ? State.Flags.ABORTED : State.Flags.UNKNOWN;
@@ -307,6 +358,16 @@ public class TransactionalOnlineAttributeWriter implements OnlineAttributeWriter
       }
       state = State.Flags.COMMITTED;
       return CompletableFuture.completedFuture(true);
+    }
+
+    private CompletableFuture<Void> handleTryCommitResponse(Response response) {
+      if (response.getFlags() != Flags.UPDATED) {
+        state =
+            response.getFlags() == Flags.DUPLICATE ? State.Flags.COMMITTED : State.Flags.ABORTED;
+        return CompletableFuture.failedFuture(
+            new TransactionRejectedException(transactionId, response.getFlags()));
+      }
+      return CompletableFuture.completedFuture(null);
     }
 
     private void processArrivedResponse(@Nullable Response response, @Nullable Throwable err) {
@@ -456,7 +517,48 @@ public class TransactionalOnlineAttributeWriter implements OnlineAttributeWriter
     }
 
     public CompletableFuture<Void> rollback() {
+      state = State.Flags.ABORTED;
       return manager.rollback(transactionId).thenApply(r -> null);
+    }
+
+    /**
+     * Verify that all inputs registered in this transaction are still up-to-date without committing
+     * any outputs. If a conflict is detected or the transaction is already rejected, throws {@link
+     * TransactionRejectedException}. If no inputs were registered ({@link State.Flags#UNKNOWN}) or
+     * a commit was already attempted, this is a no-op.
+     *
+     * @throws TransactionRejectedException if the transaction is out-of-sync, rejected, or timed
+     *     out
+     */
+    public void tryCommit() throws TransactionRejectedException {
+      if (state == State.Flags.UNKNOWN || commitAttempted) {
+        return;
+      }
+      await(tryCommitAsync(), manager.getCfg().getTransactionTimeoutMs());
+    }
+
+    private void await(CompletableFuture<Void> future, long timeoutMs)
+        throws TransactionRejectedException {
+      try {
+        future.get(timeoutMs, TimeUnit.MILLISECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new TransactionRejectedException(getTransactionId(), Flags.ABORTED, e);
+      } catch (TimeoutException e) {
+        throw new TransactionRejectedException(getTransactionId(), Flags.ABORTED, e);
+      } catch (ExecutionException e) {
+        Throwable cause = e.getCause();
+        if (cause instanceof TransactionRejectedException) {
+          throw (TransactionRejectedException) cause;
+        }
+        if (cause instanceof RuntimeException) {
+          throw (RuntimeException) cause;
+        }
+        if (cause instanceof Error) {
+          throw (Error) cause;
+        }
+        throw new TransactionRejectedException(getTransactionId(), Flags.ABORTED, cause);
+      }
     }
 
     public void sync() throws TransactionRejectedException {
@@ -476,6 +578,77 @@ public class TransactionalOnlineAttributeWriter implements OnlineAttributeWriter
         }
       }
     }
+  }
+
+  /**
+   * Scoped transaction handle passed to user code in {@link #call(TransactionFunction)} / {@link
+   * #run(TransactionConsumer)}. Stages outputs until commit so that any {@link RuntimeException}
+   * thrown by user code can be verified with {@link Transaction#tryCommit()} without committing
+   * outputs. Any reads that preconditions depend on must be registered via {@link #update(List)}
+   * before throwing.
+   */
+  public static class BufferedTransaction {
+
+    private final Transaction delegate;
+    private final List<StreamElement> outputs = new ArrayList<>();
+
+    private BufferedTransaction(Transaction delegate) {
+      this.delegate = delegate;
+    }
+
+    public String getTransactionId() {
+      return delegate.getTransactionId();
+    }
+
+    public State.Flags getState() {
+      return delegate.getState();
+    }
+
+    public long getSequentialId() {
+      return delegate.getSequentialId();
+    }
+
+    public long getStamp() {
+      return delegate.getStamp();
+    }
+
+    public void update(List<KeyAttribute> addedInputs) {
+      delegate.update(addedInputs);
+    }
+
+    public void sync() throws TransactionRejectedException {
+      delegate.sync();
+    }
+
+    public void tryCommit() throws TransactionRejectedException {
+      delegate.tryCommit();
+    }
+
+    public void write(StreamElement element) {
+      outputs.add(Objects.requireNonNull(element));
+    }
+
+    public void addOutputs(Collection<StreamElement> elements) {
+      outputs.addAll(Objects.requireNonNull(elements));
+    }
+
+    public void clearOutputs() {
+      outputs.clear();
+    }
+
+    List<StreamElement> getOutputs() {
+      return outputs;
+    }
+  }
+
+  @FunctionalInterface
+  public interface TransactionFunction<R> {
+    R apply(BufferedTransaction transaction) throws TransactionRejectedException;
+  }
+
+  @FunctionalInterface
+  public interface TransactionConsumer {
+    void accept(BufferedTransaction transaction) throws TransactionRejectedException;
   }
 
   @Getter private final OnlineAttributeWriter delegate;
@@ -587,5 +760,86 @@ public class TransactionalOnlineAttributeWriter implements OnlineAttributeWriter
 
   public Transaction begin(String transactionId) {
     return new Transaction(transactionId);
+  }
+
+  /**
+   * Execute {@code body} inside a transaction with a generated transaction ID. If {@code body}
+   * throws a {@link RuntimeException}, verifies via {@link Transaction#tryCommit()} whether the
+   * read data was up-to-date: throws {@link TransactionRejectedException} if out-of-sync, otherwise
+   * rolls back and rethrows the original {@link RuntimeException}.
+   */
+  public <R> R call(TransactionFunction<R> body) throws TransactionRejectedException {
+    return call(UUID.randomUUID().toString(), body);
+  }
+
+  /**
+   * Execute {@code body} inside a transaction with the given {@code transactionId}. If {@code body}
+   * throws a {@link RuntimeException}, verifies via {@link Transaction#tryCommit()} whether the
+   * read data was up-to-date: throws {@link TransactionRejectedException} if out-of-sync, otherwise
+   * rolls back and rethrows the original {@link RuntimeException}.
+   */
+  public <R> R call(String transactionId, TransactionFunction<R> body)
+      throws TransactionRejectedException {
+    try (Transaction t = begin(transactionId)) {
+      BufferedTransaction scope = new BufferedTransaction(t);
+      try {
+        R result = body.apply(scope);
+        if (t.getState() != State.Flags.UNKNOWN || !scope.getOutputs().isEmpty()) {
+          commitSync(t, scope.getOutputs());
+        }
+        return result;
+      } catch (TransactionRejectedException e) {
+        throw e;
+      } catch (TransactionRejectedRuntimeException e) {
+        throw (TransactionRejectedException) e.getCause();
+      } catch (RuntimeException e) {
+        scope.clearOutputs();
+        if (t.getState() != State.Flags.UNKNOWN && !t.commitAttempted) {
+          t.tryCommit();
+          rollbackSync(t, e);
+        }
+        throw e;
+      }
+    }
+  }
+
+  public void run(TransactionConsumer body) throws TransactionRejectedException {
+    run(UUID.randomUUID().toString(), body);
+  }
+
+  public void run(String transactionId, TransactionConsumer body)
+      throws TransactionRejectedException {
+    call(
+        transactionId,
+        t -> {
+          body.accept(t);
+          return null;
+        });
+  }
+
+  private void commitSync(Transaction t, List<StreamElement> outputs)
+      throws TransactionRejectedException {
+    CompletableFuture<Void> res = new CompletableFuture<>();
+    t.commitWrite(
+        outputs,
+        (succ, exc) -> {
+          if (exc != null) {
+            res.completeExceptionally(exc);
+          } else {
+            res.complete(null);
+          }
+        });
+    t.await(res, manager.getCfg().getTransactionTimeoutMs());
+  }
+
+  private void rollbackSync(Transaction t, Throwable original) {
+    try {
+      t.rollback().get(manager.getCfg().getSyncTimeoutMs(), TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      original.addSuppressed(e);
+    } catch (ExecutionException | TimeoutException e) {
+      original.addSuppressed(e);
+    }
   }
 }

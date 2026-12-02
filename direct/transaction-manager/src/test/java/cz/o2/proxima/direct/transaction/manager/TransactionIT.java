@@ -116,6 +116,118 @@ public class TransactionIT {
     direct.close();
   }
 
+  @Test(timeout = 30_000)
+  public void testPreconditionFailureOnStaleDataAndTransactionIdReuse() throws Exception {
+    TransactionalOnlineAttributeWriter writer =
+        Optionals.get(direct.getWriter(amount)).transactional();
+    String key = "user-precondition";
+
+    // Seed initial amount = 10.0
+    replicatedLatch = new CountDownLatch(1);
+    writer.run(
+        t -> {
+          t.update(Collections.singletonList(KeyAttributes.ofMissingAttribute(user, key, amount)));
+          t.write(amount.upsert(key, System.currentTimeMillis(), 10.0));
+        });
+    assertTrue(replicatedLatch.await(10, TimeUnit.SECONDS));
+
+    // Case 1: Tx1 reads amount = 10.0, Tx2 concurrently updates amount to 100.0 and commits,
+    // then Tx1 checks precondition (needs >= 50.0) and throws IllegalStateException.
+    // Because Tx1's read is stale, writer.run() must throw TransactionRejectedException (not ISE).
+    CountDownLatch tx1Opened = new CountDownLatch(1);
+    CountDownLatch tx2Committed = new CountDownLatch(1);
+    AtomicReference<Throwable> tx1Error = new AtomicReference<>();
+
+    Thread tx1 =
+        new Thread(
+            () -> {
+              try {
+                writer.run(
+                    t -> {
+                      Optional<KeyValue<Double>> val = view.get(key, amount);
+                      assertTrue(val.isPresent());
+                      t.update(Collections.singletonList(KeyAttributes.ofStreamElement(val.get())));
+                      t.sync();
+                      tx1Opened.countDown();
+                      ExceptionUtils.ignoringInterrupted(
+                          () -> assertTrue(tx2Committed.await(10, TimeUnit.SECONDS)));
+                      if (val.get().getParsedRequired() < 50.0) {
+                        throw new IllegalStateException("Insufficient funds");
+                      }
+                      t.write(
+                          amount.upsert(
+                              key,
+                              System.currentTimeMillis(),
+                              val.get().getParsedRequired() - 50.0));
+                    });
+              } catch (Throwable err) {
+                tx1Error.set(err);
+              }
+            });
+    tx1.start();
+
+    assertTrue(tx1Opened.await(10, TimeUnit.SECONDS));
+    replicatedLatch = new CountDownLatch(1);
+    writer.run(
+        t -> {
+          Optional<KeyValue<Double>> val = view.get(key, amount);
+          assertTrue(val.isPresent());
+          t.update(Collections.singletonList(KeyAttributes.ofStreamElement(val.get())));
+          t.write(amount.upsert(key, System.currentTimeMillis(), 100.0));
+        });
+    assertTrue(replicatedLatch.await(10, TimeUnit.SECONDS));
+    tx2Committed.countDown();
+    tx1.join(10_000);
+
+    assertTrue(
+        "Expected TransactionRejectedException, got " + tx1Error.get(),
+        tx1Error.get() instanceof TransactionRejectedException);
+
+    // Case 2: Deterministic transactionId fails precondition on up-to-date data (100.0 < 200.0):
+    // TRY_COMMIT succeeds -> rolls back -> rethrows IllegalStateException (transaction is ABORTED).
+    String deterministicTxId = UUID.randomUUID().toString();
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            writer.run(
+                deterministicTxId,
+                t -> {
+                  Optional<KeyValue<Double>> val = view.get(key, amount);
+                  assertTrue(val.isPresent());
+                  t.update(Collections.singletonList(KeyAttributes.ofStreamElement(val.get())));
+                  if (val.get().getParsedRequired() < 200.0) {
+                    throw new IllegalStateException("Still insufficient funds");
+                  }
+                }));
+
+    // Top up to 250.0, then retry with the SAME deterministic transactionId -> must succeed
+    // because TRY_COMMIT did not commit the failed attempt.
+    replicatedLatch = new CountDownLatch(1);
+    writer.run(
+        t -> {
+          Optional<KeyValue<Double>> val = view.get(key, amount);
+          assertTrue(val.isPresent());
+          t.update(Collections.singletonList(KeyAttributes.ofStreamElement(val.get())));
+          t.write(amount.upsert(key, System.currentTimeMillis(), 250.0));
+        });
+    assertTrue(replicatedLatch.await(10, TimeUnit.SECONDS));
+
+    replicatedLatch = new CountDownLatch(1);
+    writer.run(
+        deterministicTxId,
+        t -> {
+          Optional<KeyValue<Double>> val = view.get(key, amount);
+          assertTrue(val.isPresent());
+          t.update(Collections.singletonList(KeyAttributes.ofStreamElement(val.get())));
+          assertTrue(val.get().getParsedRequired() >= 200.0);
+          t.write(
+              amount.upsert(
+                  key, System.currentTimeMillis(), val.get().getParsedRequired() - 200.0));
+        });
+    assertTrue(replicatedLatch.await(10, TimeUnit.SECONDS));
+    assertEquals(50.0, view.get(key, amount).map(KeyValue::getParsedRequired).orElse(-1.0), 0.0001);
+  }
+
   @Test(timeout = 100_000)
   public void testAtomicAmountTransfer() throws InterruptedException {
     // we begin with all amounts equal to zero

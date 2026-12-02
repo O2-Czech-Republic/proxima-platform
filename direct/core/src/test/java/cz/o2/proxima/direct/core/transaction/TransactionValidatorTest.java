@@ -132,6 +132,45 @@ public class TransactionValidatorTest {
     assertTrue(write("k2", 1) instanceof TransactionPreconditionFailedException);
   }
 
+  @Test(timeout = 10_000)
+  public void testWriteDuplicateOutdatedOnUpdate() {
+    AtomicBoolean oneCommitted = new AtomicBoolean();
+    this.toReturn =
+        request -> {
+          if (!oneCommitted.get()) {
+            Response response = getResponse(request);
+            if (response.getFlags() == Flags.COMMITTED) {
+              oneCommitted.set(true);
+            }
+            return response;
+          }
+          return getRejectedResponse(request);
+        };
+    assertNull(write("k1", 1));
+    assertTrue(write("k2", 1) instanceof TransactionRejectedException);
+  }
+
+  @Test(timeout = 10_000)
+  public void testWriteDuplicateOutdatedOnTryCommit() {
+    AtomicBoolean oneCommitted = new AtomicBoolean();
+    this.toReturn =
+        request -> {
+          if (!oneCommitted.get()) {
+            Response response = getResponse(request);
+            if (response.getFlags() == Flags.COMMITTED) {
+              oneCommitted.set(true);
+            }
+            return response;
+          }
+          if (request.getFlags() == Request.Flags.TRY_COMMIT) {
+            return Response.forRequest(request).aborted();
+          }
+          return getResponse(request);
+        };
+    assertNull(write("k1", 1));
+    assertTrue(write("k2", 1) instanceof TransactionRejectedException);
+  }
+
   @Test
   public void testTransactionValidatorRejected() throws InterruptedException {
     StreamElement element = intField.upsert("key", System.currentTimeMillis(), 1);
@@ -194,6 +233,8 @@ public class TransactionValidatorTest {
         return Response.forRequest(request)
             .open(seqId.incrementAndGet(), System.currentTimeMillis());
       case UPDATE:
+      case TRY_COMMIT:
+      case ROLLBACK:
         return Response.forRequest(request).aborted();
     }
     throw new IllegalArgumentException("Invalid request " + request);
@@ -207,7 +248,10 @@ public class TransactionValidatorTest {
         return Response.forRequest(request)
             .open(seqId.incrementAndGet(), System.currentTimeMillis());
       case UPDATE:
+      case TRY_COMMIT:
         return Response.forRequest(request).updated();
+      case ROLLBACK:
+        return Response.forRequest(request).aborted();
     }
     throw new IllegalArgumentException("Invalid request " + request);
   }

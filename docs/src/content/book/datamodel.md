@@ -1,149 +1,254 @@
 ---
 headless: false
 draft: false
+title: "Data Model"
 ---
-## Data model
 
-This chapter describes how Proxima platform maps its data model to in terms of _entities_ and _attributes_ on the core abstraction - a _commit log_ (a stream).
+# Data Model
 
-### Entities
+This chapter describes how the Proxima Platform models domain data in terms of _entities_ and _attributes_ on top of its core abstraction: an immutable, partitioned stream of attribute updates.
 
-The platform defines the complete data model in terms of abstract _entities_. Each _entity_ has a _key_ and a set of _attributes_ that have a type and associated serialization.
+## Entities
 
-A _key_ is unique string identification of any particular instance of an entity. _Attributes_ is a set of properties that the particular entity can have. We can imagine that as a (sparse) table as follows:
+Proxima defines the complete data model in terms of abstract _entities_. Each _entity_ has a string _key_ (identifying a specific entity instance) and a set of typed _attributes_. Conceptually, an entity resembles a sparse wide-column table:
 
-| Entity key | AttributeX  | AttributeY  |
-| ---------- | ----------- | ----------- |
-| first      | 1           | 2           |
-| second     | 2           | 3           |
+| Entity key | `details` | `preferences` | `event.1700000000001` | `event.1700000000002` |
+| ---------- | --------- | ------------- | --------------------- | --------------------- |
+| `user-1`   | `{...}`   | `{...}`       | `{...}`               | `{...}`               |
+| `user-2`   | `{...}`   | _(missing)_   | `{...}`               | _(missing)_           |
 
-Here we see two instances of a particular entity with attribute `Attribute1` and `Attribute2` with type `int`.
+Entity names must match `[a-zA-Z_][a-zA-Z0-9_]*`, and attribute names must match `[a-zA-Z_][a-zA-Z0-9_\-$]*(\.\*)?`.
 
-The type and serialization of all attributes is defined by a _scheme_ and associated [ValueSerializer](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/scheme/ValueSerializer.html). Let's assume we have an eshop which sells some goods. A typical eshop will have a database of products and users and will want to track behavior of users on the website in order to provide some level of personification. Given such use case, we would define entities in HOCON configuration as follows:
+The data type and binary serialization of every attribute are defined by a _scheme_ URI resolved by a [`ValueSerializerFactory`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/scheme/ValueSerializerFactory.html) into a [`ValueSerializer`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/scheme/ValueSerializer.html).
 
-```
+Consider an e-commerce site with products, users, and user interaction events. In HOCON configuration, you declare these entities as follows:
+
+```hocon
 entities {
-  # user entity, let's make this really simple
+  # User entity
   user {
     attributes {
+      # Scalar attribute for user profile details (e.g., name, email)
+      details { scheme: "proto:cz.o2.proxima.example.user.User$Details" }
 
-      # some details of user - e.g. name, email, ...
-      details { scheme: "proto:cz.o2.proxima.example.Example.UserDetails" }
+      # Scalar attribute holding computed user preferences
+      preferences { scheme: "proto:cz.o2.proxima.example.user.User$Preferences" }
 
-      # model of preferences based on events
-      preferences { scheme: "proto:cz.o2.proxima.example.Example.UserPreferences" }
-
-      # selected events are stored to user's history
-      "event.*" { scheme: "proto:cz.o2.proxima.example.Example.BaseEvent" }
-
+      # Wildcard attribute storing selected events in the user's history
+      "event.*" { scheme: "proto:cz.o2.proxima.example.event.Event$BaseEvent" }
     }
   }
-  # entity describing a single good we want to sell
+
+  # Entity describing a single product
   product {
-    # note: we have to split to separate attributes each attribute that we want to be able
-    # to update *independently*
+    # Split properties into separate attributes whenever they need to be updated independently
     attributes {
+      price { scheme: "proto:cz.o2.proxima.example.product.Product$Price" }
+      details { scheme: "proto:cz.o2.proxima.example.product.Product$Details" }
 
-      # price, with some possible additional information, like VAT and other stuff
-      price { scheme: "proto:cz.o2.proxima.example.Example.Price" }
-
-      # some general details of the product
-      details { scheme: "proto:cz.o2.proxima.example.Example.ProductDetails" }
-
-      # list of associated categories
-      "category.*" { scheme: "proto:cz.o2.proxima.example.Example.ProductCategory" }
-
+      # Wildcard attribute representing associated categories
+      "category.*" { scheme: "proto:cz.o2.proxima.example.product.Product$Category" }
     }
   }
 
-  # the events which link users to goods
+  # Atomic event entity linking users to products
   event {
     attributes {
-
-      # the event is atomic entity with just a single attribute
-      data { scheme: "proto:cz.o2.proxima.example.Example.BaseEvent" }
-
+      data { scheme: "proto:cz.o2.proxima.example.event.Event$BaseEvent" }
     }
   }
 }
 ```
 
-Such configuration defines three entities - _user_, _product_ and _event_. Entity _user_ has three attributes - _details_, _preferences_ and _event.*_. Let's see what this means in the following section.
+### Entity Inheritance (`from`)
 
-#### Attributes
+An entity can inherit all attribute definitions from another entity using the `from` keyword. This is useful when you want a separate logical entity (with its own attribute families and storage layout) that shares an existing schema:
 
-Each _attribute_ is of two possible types:
+```hocon
+entities {
+  product_archive {
+    from: product
+  }
+}
+```
 
- * scalar attribute
- * wildcard attribute
+## Attributes
 
-##### Scalar attributes
+Attributes fall into three categories: **scalar**, **wildcard**, and **proxy** attributes.
 
-`Details` and `preferences` are examples of a _scalar attribute_ of entity _user_. Such attribute may be present or missing (be null), but if present it can have only single value of given type. The type of the attribute is given by its _scheme_. _Scheme_ is [URI](https://en.wikipedia.org/wiki/Uniform_Resource_Identifier) which points to a [ValueSerializerFactory](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/scheme/ValueSerializerFactory.html), which creates instances of [ValueSerializer](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/scheme/ValueSerializer.html). This serializer is then used whenever the platform needs to convert the object representing the attribute's value to bytes and back.
+### Scalar Attributes
 
-The scheme `proto:` used in the example above declares that the attribute will be serialized using [ProtoValueSerializer](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/scheme/proto/ProtoSerializerFactory.ProtoValueSerializer.html) and hold a corresponding class that was generated using `protoc` (and extends [Message](https://www.javadoc.io/doc/com.google.protobuf/protobuf-java/latest/com/google/protobuf/Message.html)). For details refer to [protocol buffers](https://developers.google.com/protocol-buffers) documentation.
+`details` and `preferences` on entity `user` are _scalar attributes_. For any given entity key, a scalar attribute either holds a single typed value or is absent (deleted/never written).
 
+The attribute's `scheme` URI determines its Java type and serialization format—for example `string`, `integer`, `long`, `float`, `double`, `bytes`, `json`, `proto:<ClassName>`, `json-proto:<ClassName>`, `avro:<ClassName>`, or `schema-registry:<url>/<subject>`. See [Serialization schemes]({{< relref "/book/schemes" >}}) for the complete reference.
 
-##### Wildcard attributes
-Attribute `event.*` of entity _user_ is an example of _wildcard attribute_. Such attribute can be viewed as a collection of key-value pairs. That is to say - there may exist multiple instances of attribute `event.*`. The asterisk (\*) represents a _suffix_ of the wildcard attribute. The suffix can hold string data that represent the specific instance of the attribute. An example might be attribute `event.640ab744-3b3e-11ed-936b-e5b6cd08b011` or `event.719aadec-3b3e-11ed-936b-e5b6cd08b011`, which point to entity _event_ with key `640ab744-3b3e-11ed-936b-e5b6cd08b011` and `719aadec-3b3e-11ed-936b-e5b6cd08b011`, respectively. Wildcard attributes are useful to represent:
+### Wildcard Attributes
 
- * lists (iterables)
- * maps
- * relations
+An attribute whose name ends with `.*` (such as `event.*` on `user` or `category.*` on `product`) is a _wildcard attribute_. Conceptually, it represents a sorted map of `(suffix -> value)` entries scoped to an entity key.
 
-We will see examples of all these uses throughout this book.
+For example, entity `user` with key `alice` may simultaneously hold:
+- `event.1700000000001`
+- `event.1700000000042`
+- `event.640ab744-3b3e-11ed-936b-e5b6cd08b011`
 
-### StreamElement
+Wildcard attributes naturally model:
+- **Time-ordered histories / lists** (using timestamp or reverse-timestamp suffixes)
+- **Key-value maps** (using item identifiers as suffixes)
+- **One-to-many / many-to-many relations** (e.g. `product.category.<categoryId>`)
 
-The platform handles all data as _data streams_ consisting of _upserts_ and _deletions_ of data. Each _upsert_ or _delete_ is an immutable event describing that a new data element was added, updated or removed. Every [StreamElement](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/storage/StreamElement.html) consists of the following parts:
+Wildcard attributes support prefix scans (`scanWildcard`) in random-access stores as well as atomic bulk deletion of all suffixes via a _delete wildcard_ operation.
 
-|  entity   |  attribute  |  key  |  timestamp | value | delete wildcard flag |
-|-----------|-------------|-------|------------|-------|----------------------|
+### Proxy Attributes
 
-Entity is represented by [EntityDescriptor](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/repository/EntityDescriptor.html), attribute is represented by its name (which is especially needed for wildcard attributes, because name of the attribute does not represent a specific instance of the attribute) and [AttributeDescriptor](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/repository/AttributeDescriptor.html).
+A _proxy attribute_ presents a virtual attribute view backed by one or more underlying ("raw") attributes on the same entity, applying a name transformation on reads and/or writes via [`ElementWiseProxyTransform`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/transform/ElementWiseProxyTransform.html) (or an operator-specific `ProxyTransform`).
 
-Key, timestamp and value are the key of the entity (representing a "row"), timestamp is epoch timestamp in millis representing the instant at which the particular change (upsert or delete) happened and value is the new updated value (for upserts) or null (for deletes).
+Proxy attributes are commonly used to:
+- Hide internal/protected storage attributes (conventionally prefixed with `_`, such as `_e.*`) behind a clean public attribute name
+- Rename or normalize wildcard suffixes transparently
+- Route reads and writes to different underlying attributes (for example, in multi-cluster replication topologies)
 
-_Delete wildcard flag_ is a special delete event that deletes _all instances of a wildcard attribute_.
+#### Symmetric Proxy
 
-A _stream_ is an unbounded, generally unordered sequence of stream elements. For example, let's see a part of stream consisting of the following elements:
+Applies the same transform in both directions (`toProxy` on reads, `fromProxy` on writes):
 
+```hocon
+entities {
+  proxied {
+    attributes {
+      # Internal raw attribute mapped to physical storage
+      "_e.*" { scheme: bytes }
 
-|  entity   |   attribute   |  key  |   timestamp   | value | delete wildcard flag | _type_        |
-|-----------|---------------|-------|---------------|-------|----------------------|---------------|
-|    user   |    details    |  me   |  1234567890500 | ....  |        false         | _upsert_ |
-|    user   |  preferences  |  you  |  1234567890400 | ....  |        false         | _upsert_ |
-|    event  |  data         | ${UUID}  |  1234567890900 | ....  |        false         | _upsert_ |
-|    user   |   details     | other |  1234567890300 | null  |        false         | _delete_ |
-|   product |  category.\*  | book  |  1234567890900 | null  |        true          | _delete wildcard_ |
+      # Public proxy attribute exposed to applications
+      "event.*" {
+        proxy: "_e.*"
+        apply: cz.o2.proxima.example.EventProxyTransform
+      }
+    }
+  }
+}
+```
 
-Such stream would represent events, in the same order as in the table above:
- * insert new details of entity user, key _me_ with given value at timestamp 1234567890500
- * insert new preferences of entity user, key _you_ with given value at timestamp 1234567890400
- * insert new event, attribute data, with key of given UUID and given value at 1234567890900
- * delete details of user _other_ at 1234567890300
- * delete _all_ attributes `category.*` from entity product, key _book_ at 1234567890900
+#### Asymmetric Proxy
 
-### Stream-table duality
+Separates read and write paths so writes go to one target attribute while reads come from another:
 
-A [stream-table duality](https://docs.confluent.io/platform/current/streams/concepts.html#duality-of-streams-and-tables) is a technique of converting streams of upserts and deletes into a table view. This is essential for the platform, as it defines how to _reduce_ a stream to a _snapshot_ at given timestamp. Snapshot of a stream at time _T_ is a collection of all stream elements that were written with timestamp _<= T_.The reduction performs compaction of the stream, so that duplicates (updates of the same attribute) are resolved so that only the most recent change is kept (or the attribute is deleted, if the most recent element is delete).
+```hocon
+entities {
+  proxied {
+    attributes {
+      "_e.*" { scheme: bytes }
+      "raw.*" { scheme: bytes }
 
-Let's demonstrate this on the same stream we have in previous section. Let's suppose, that we are starting with the following snapshot:
+      "asymmetric.*" {
+        proxy {
+          write {
+            into: "_e.*"
+            apply: cz.o2.proxima.example.WriteProxyTransform
+          }
+          read {
+            from: "raw.*"
+            apply: cz.o2.proxima.example.ReadProxyTransform
+          }
+        }
+      }
+    }
+  }
+}
+```
 
+You can also specify only a `write` block or only a `read` block (in which case you must specify `scheme` explicitly because the non-proxied side behaves as a regular attribute), or override the `scheme` on any proxy attribute.
 
-|  entity   |   attribute   |  key  |   timestamp   | value |
-|-----------|---------------|-------|---------------|-------|
-|   user    |    details    |  other  |  1234567890000 | ....  |
-|   product |  details      |  car  |  1234567880100 | ....  |
-|   product |   category.books | book | 1234567870000 | .... |
+`ElementWiseProxyTransform` provides built-in factory helpers for common name transformations:
+- `ElementWiseProxyTransform.identity()`
+- `ElementWiseProxyTransform.renaming(proxyPrefix, rawPrefix)`
+- `ElementWiseProxyTransform.droppingUntilCharacter(character, rawPrefix)`
+- `ElementWiseProxyTransform.composite(transforms...)`
+- `ElementWiseProxyTransform.from(fromProxyFn, toProxyFn)`
 
-Applying our previous stream to this snapshot we receive:
+## `StreamElement`
 
-|  entity   |   attribute   |  key  |   timestamp   | value |
-|-----------|---------------|-------|---------------|-------|
-|   product |  details      |  car  |  1234567880100 | .... |
-|   user    |  details      |  me   |  1234567890500 | .... |
-|   user    |  preferences  |  you  |  1234567890400 | .... |
-|   event   |  data         | ${UUID} | 1234567890900 | .... |
+Proxima represents every mutation in the platform—whether an insert, an update, a single deletion, or a wildcard deletion—as an immutable [`StreamElement`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/storage/StreamElement.html).
 
-In the following chapter, we will use these concepts to see how Proxima platform maps streams and snapshots to different storages.
+| Field | Type | Description |
+| ----- | ---- | ----------- |
+| `entityDescriptor` | `EntityDescriptor` | Metadata of the target entity. |
+| `attributeDescriptor` | `AttributeDescriptor<?>` | Metadata of the attribute definition (for wildcards, the `prefix.*` descriptor). |
+| `uuid` / `sequentialId` | `String` / `long` | Unique event identifier. Non-transactional writes use a non-empty `uuid`; transactional writes use a positive monotonic `sequentialId`. |
+| `key` | `String` | Entity key ("row" identifier). |
+| `attribute` | `String` | Concrete attribute name (e.g. `details` or `event.1700000000001`, or `category.*` for wildcard deletes). |
+| `stamp` | `long` | Event timestamp in epoch milliseconds. |
+| `value` | `byte[]` (`@Nullable`) | Serialized attribute payload for upserts, or `null` for deletes. |
+| `deleteWildcard` | `boolean` | When `true` (with `value == null`), deletes all suffixes matching the wildcard attribute for the given key. |
+
+### Creating `StreamElement` Instances
+
+Use the static factory methods on `StreamElement` (or the type-safe helpers on a [generated `Model`]({{< relref "/book/generator" >}})):
+
+```java
+// Upsert a scalar or wildcard attribute
+StreamElement upsert = StreamElement.upsert(
+    userEntity,
+    detailsAttr,
+    UUID.randomUUID().toString(),
+    "user-1",
+    "details",
+    System.currentTimeMillis(),
+    detailsAttr.getValueSerializer().serialize(userDetails));
+
+// Delete a single attribute (or a specific wildcard instance)
+StreamElement delete = StreamElement.delete(
+    userEntity,
+    detailsAttr,
+    UUID.randomUUID().toString(),
+    "user-1",
+    "details",
+    System.currentTimeMillis());
+
+// Delete ALL instances of a wildcard attribute for key "book-42"
+StreamElement deleteAllCategories = StreamElement.deleteWildcard(
+    productEntity,
+    categoryAttr,
+    UUID.randomUUID().toString(),
+    "book-42",
+    System.currentTimeMillis());
+```
+
+A _stream_ is an unbounded, generally unordered sequence of `StreamElement`s:
+
+| entity | attribute | key | timestamp | value | delete wildcard | _operation_ |
+| ------ | --------- | --- | --------- | ----- | --------------- | ----------- |
+| `user` | `details` | `me` | `1700000000500` | `<bytes>` | `false` | _upsert_ |
+| `user` | `preferences` | `you` | `1700000000400` | `<bytes>` | `false` | _upsert_ |
+| `event` | `data` | `${UUID}` | `1700000000900` | `<bytes>` | `false` | _upsert_ |
+| `user` | `details` | `other` | `1700000000300` | `null` | `false` | _delete_ |
+| `product` | `category.*` | `book` | `1700000000900` | `null` | `true` | _delete wildcard_ |
+
+## Stream-Table Duality
+
+[Stream-table duality](https://docs.confluent.io/platform/current/streams/concepts.html#duality-of-streams-and-tables) defines how an unbounded stream of upserts and deletes reduces into a _table_ (called a **batch snapshot** in Proxima) at any point in time $T$:
+
+1. Take all `StreamElement`s with `stamp <= T`.
+2. Group elements by `(entity, key, attribute)`.
+3. Keep only the element with the highest timestamp (or highest `sequentialId` for transactional attributes).
+4. If the winning element is a delete (or a wildcard delete with a timestamp greater than or equal to a matching wildcard attribute's timestamp), the attribute is absent from the snapshot.
+
+For example, starting from this snapshot:
+
+| entity | attribute | key | timestamp | value |
+| ------ | --------- | --- | --------- | ----- |
+| `user` | `details` | `other` | `1700000000000` | `<old>` |
+| `product` | `details` | `car` | `1700000000100` | `<car>` |
+| `product` | `category.books` | `book` | `1700000000200` | `<cat>` |
+
+Applying the five stream elements shown above yields the compacted snapshot:
+
+| entity | attribute | key | timestamp | value |
+| ------ | --------- | --- | --------- | ----- |
+| `product` | `details` | `car` | `1700000000100` | `<car>` |
+| `user` | `details` | `me` | `1700000000500` | `<bytes>` |
+| `user` | `preferences` | `you` | `1700000000400` | `<bytes>` |
+| `event` | `data` | `${UUID}` | `1700000000900` | `<bytes>` |
+
+Notice that `user(other).details` was removed by the delete at `1700000000300`, and `product(book).category.books` was removed by the wildcard delete `product(book).category.*` at `1700000000900`.
+
+Next, see [Serialization schemes]({{< relref "/book/schemes" >}}) to learn how attribute values are typed and serialized, or proceed to [Storages]({{< relref "/book/storages" >}}) to map entities onto physical storage systems.

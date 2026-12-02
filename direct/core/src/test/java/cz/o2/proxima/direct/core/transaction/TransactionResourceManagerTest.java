@@ -533,6 +533,13 @@ public class TransactionResourceManagerTest {
                     new ThreadSafeCommitLogObserver())));
   }
 
+  @Test
+  public void testTryCommitUnknownTransactionThrows() {
+    try (TransactionResourceManager manager = TransactionResourceManager.create(direct)) {
+      assertThrows(IllegalArgumentException.class, () -> manager.tryCommit("not-open"));
+    }
+  }
+
   public static void runObservations(
       ServerTransactionManager manager, String name, CommitLogObserver observer) {
 

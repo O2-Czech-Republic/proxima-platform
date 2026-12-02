@@ -417,7 +417,7 @@ public class TransactionLogObserver implements CommitLogObserver {
       OnNextContext context,
       long requestTimestamp) {
 
-    if (request.getFlags() == Flags.COMMIT) {
+    if (request.getFlags() == Flags.COMMIT || request.getFlags() == Flags.TRY_COMMIT) {
       // enqueue this for processing after watermark
       try (var l = Locker.of(timerLock.writeLock())) {
         timers.add(
@@ -426,7 +426,10 @@ public class TransactionLogObserver implements CommitLogObserver {
                 () -> processTransactionUpdateRequest(transactionId, requestId, request, context)));
       }
       log.debug(
-          "Scheduled transaction {} commit for watermark {}", transactionId, requestTimestamp);
+          "Scheduled transaction {} {} for watermark {}",
+          transactionId,
+          request.getFlags(),
+          requestTimestamp);
     } else {
       processTransactionUpdateRequest(transactionId, requestId, request, context);
     }
@@ -498,6 +501,8 @@ public class TransactionLogObserver implements CommitLogObserver {
         switch (request.getFlags()) {
           case COMMIT:
             return transitionToCommitted(transactionId, currentState, request);
+          case TRY_COMMIT:
+            return transitionToTryCommitted(transactionId, currentState);
           case UPDATE:
             return transitionToUpdated(currentState, request);
           case ROLLBACK:
@@ -609,6 +614,26 @@ public class TransactionLogObserver implements CommitLogObserver {
       log.info("Transaction {} seqId {} committed", transactionId, currentState.getSequentialId());
       metrics.getTransactionsCommitted().increment();
       return proposedState;
+    }
+  }
+
+  private State transitionToTryCommitted(String transactionId, State currentState) {
+    synchronized (commitLock) {
+      if (!verifyNotInConflict(
+          transactionId,
+          currentState,
+          currentState.getSequentialId(),
+          currentState.getStamp(),
+          currentState.getInputAttributes())) {
+        log.info("Transaction {} seqId {} aborted", transactionId, currentState.getSequentialId());
+        metrics.getTransactionsRejected().increment();
+        return currentState.aborted();
+      }
+      log.debug(
+          "Transaction {} seqId {} verified up-to-date",
+          transactionId,
+          currentState.getSequentialId());
+      return currentState;
     }
   }
 

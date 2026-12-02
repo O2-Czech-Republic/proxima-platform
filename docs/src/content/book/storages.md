@@ -1,70 +1,50 @@
+---
+headless: false
+draft: false
+title: "Storages"
+---
+
 # Storages
 
-The platform abstracts away implementation details of various storages and focuses on key properties, which enables wrapping different storages into common interfaces.
+The Proxima Platform abstracts away implementation details of physical storage systems and exposes a uniform set of capabilities—streaming, random access, batch scans, and cached views—driven purely by configuration.
 
-## Types of storages
+## Types of Storages
 
-The platform recognizes three most important types of storages:
- * commit-log
- * random access storage
- * batch storage
+Proxima categorizes physical storages into three primary archetypes:
 
-We will describe the key properties of these three type below.
+1. **Commit log** — append-only, partitioned event stream
+2. **Random-access storage** — online key-value / wide-column database
+3. **Batch storage** — time-partitioned immutable files / blobs for historical reprocessing
 
-### Commit log
-A commit log is a type of write-once-read-many storage. The key properties are, that it consists of immutable records, that can only be appended and have associated timestamp. Such records are called _events_. A commit log is thus an **unordered** sequence of events and thus forms a _partitioned event stream_.
+### Commit Log
 
-Proxima platform further restricts this to _partitioned event stream of upserts_.
-This is due to the requirement that every event in the event stream refers to a particular _(key, attribute)_ pair, thus every event describes a change of value (or insertion of new value) of particular attribute of particular entity at given timestamp. These proparties were defined in [Data model]({{< relref "/book/datamodel" >}}) and are constituents of **StreamElement** (see [javadoc](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/storage/StreamElement.html)), a commit log is therefore a stream of StreamElements.
+A commit log is a write-once, read-many (append-only) partitioned stream of immutable [`StreamElement`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/storage/StreamElement.html) events. Every event carries `(entity, key, attribute, stamp, value/delete)` and is routed to a partition by a [`Partitioner`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/storage/commitlog/Partitioner.html).
 
-A commit log, being a stream of upserts, can be reduced to table, via the _table-stream duality_ (see [Data model]({{< relref "/book/datamodel" >}}). We can create a table from the stream of upserts by _applying_ the upserts to the initial state of the table. Provided the commit log implementation (e.g. [Apache Kafka](https://kafka.apache.org/)) is able to hold all most recent updates to any key-attributes, then we can reconstruct a table from the stream by reading all the updates and applying each individual update to initially empty table. A commit log that has this property is called a _state commit log_, because it is able to hold the state (and modifications over time) of attributes.
+By [stream-table duality]({{< relref "/book/datamodel#stream-table-duality" >}}), a commit log can be reduced into a table. When the commit log retains the latest update for every `(key, attribute)` pair (for example, an [Apache Kafka](https://kafka.apache.org/) log-compacted topic), it is called a **state commit log** (`state-commit-log`) and can also power a locally materialized [`CachedView`]({{< relref "/book/operators/direct#creating-a-cached-view-cachedview" >}}).
 
-Main purpose of a commit log is to persist all changes to the data stored in the platform and then eventually consistently propagate those to rest of the storages in the platform. Therefore this storage is often called _primary_ storage, while the other storages are often referred to as _replicas_ (see [Replication]({{< relref "/book/replication" >}})).
+The primary role of a commit log is to durably persist writes first (as the `primary` attribute family) before the [Replication controller]({{< relref "/book/replication" >}}) propagates updates to all `replica` storages.
 
-### Random access storage
-A typical example of a random access storage is a NoSQL database, whose data can be accessed via random _get_ and _list_ requests. Such storage is an implementation of table, which can be derived from commit log by applying the upserts to the random access storage.
+### Random-Access Storage
 
-A typical requirements for a random access storage are as follows:
- * efficient lookup of key-attribute pairs
- * ability to list attributes (columns) based on prefix
- * ability to retrieve attributes of particular key (row) lexicographically ordered
+A random-access storage (typically a NoSQL wide-column store or relational database) materializes the latest table state for low-latency serving:
 
-The typical implementations of random access storage are:
- * [Apache Cassandra](https://cassandra.apache.org/_/index.html)
- * [Apache HBase](https://hbase.apache.org/)
- * [Google BigTable](https://cloud.google.com/bigtable)
- * many more
+- Point lookups by `(entity, key, attribute)`
+- Prefix scans of wildcard attributes ordered lexicographically (`scanWildcard`)
+- Optional primary-key listing (`list-primary-key`) and full-table batch snapshot scans (`batch-snapshot`)
 
-The main purpose of a random access database is to enable efficient serving of data stored in the platform to users.
+Typical backends include [Apache Cassandra](https://cassandra.apache.org/), [Apache HBase](https://hbase.apache.org/), [Google Cloud Bigtable](https://cloud.google.com/bigtable), and [JDBC]({{< relref "/book/supported-io#jdbc-relational-databases" >}}).
 
-### Batch storage
-A batch storage serves as a durably persisted commit log. The purpose of such persistence is to be able to reprocess historical events that might not be present in the commit log itself, due to log rotation. Therefore the batch storage holds upserts partitioned by enitty and _time windows_ (e.g. one hour, one day). Every such time window of upserts is packed into single file (a blob), which is then uploaded on the batch storage and is not further mutable.
+### Batch Storage
 
-A typical implementations of batch storage are:
- * [Apache Hadoop HDFS](https://hadoop.apache.org/)
- * [Google Cloud Storage](https://cloud.google.com/storage)
- * [Amazon S3](https://aws.amazon.com/s3/)
- * [MinIO](https://min.io/)
+A batch storage persists the commit log durably as immutable, time-windowed files (binary blobs, JSON, or Parquet). Because commit logs typically rotate or compact old records, batch storage enables full or time-bounded historical reprocessing (`batch-updates`) for analytics, backfills, and ML training.
 
-Because the upserts are partitioned based on time windows, the batch storage is able to efficiently provide upserts only for a specific time interval and it is therefore not necessary to process all upserts at once.
+Typical backends include [Google Cloud Storage](https://cloud.google.com/storage), [Amazon S3](https://aws.amazon.com/s3/) / [MinIO](https://min.io/), and [Apache Hadoop HDFS](https://hadoop.apache.org/).
 
-## Mapping of attributes to storages
+## Mapping Attributes to Storages (`attributeFamilies`)
 
-Attributes are mapped on various types of storages via a concept called _attribute family_. Each attribute family consists of a set of attributes of a single entity. Each of these attributes is then declared to be stored in a given type of storage - either a _commit log_, _random access storage_ or a _batch storage_. Let's see how to define such attribute family (`entities` are taken from [Data model]({{< relref "/book/datamodel" >}})):
-```
-# entities defined in data model
-entities {
-  user {
-    attributes { ... }
-  }
-  product {
-    attributes { ... }
-  }
-  event {
-    attributes { ... }
-  }
-}
+Attributes are bound to physical storages via **attribute families**. Each attribute family belongs to a single `entity`, covers one or more of its `attributes` (or `["*"]` for all attributes), points to a physical `storage` URI, and declares a `type` (`primary` or `replica`) and `access` capabilities.
 
+```hocon
 attributeFamilies {
 
   user-commit-log {
@@ -72,14 +52,14 @@ attributeFamilies {
     attributes: [ "*" ]
     type: primary
     storage: "kafka://kafka-broker:9092/user-topic"
-    access: commit-log
+    access: [ commit-log, state-commit-log, cached-view ]
   }
 
   user-random-access {
     entity: user
     attributes: [ "details", "preferences" ]
     type: replica
-    storage: "cassandra://cassandra-seed:9042/user_table?primary=user"
+    storage: "cassandra://cassandra-seed:9042/eshop.user_table?primary=user"
     access: random-access
   }
 
@@ -87,16 +67,8 @@ attributeFamilies {
     entity: user
     attributes: [ "event.*" ]
     type: replica
-    storage: "cassandra://cassandra-seed:9042/user_event_table?primary=user&secondary=stamp"
+    storage: "cassandra://cassandra-seed:9042/eshop.user_event_table?primary=user&secondary=stamp"
     access: random-access
-  }
-
-  product-commit-log {
-    entity: product
-    attributes: [ "*" ]
-    type: primary
-    storage: "kafka://kafka-broker:9092/product-topic"
-    access: [ commit-log, state-commit-log ]
   }
 
   event-commit-log {
@@ -107,34 +79,111 @@ attributeFamilies {
     access: commit-log
   }
 
+  event-batch-storage {
+    entity: event
+    attributes: [ "*" ]
+    type: replica
+    storage: "gs://my-bucket/proxima/events"
+    access: batch-updates
+    format: parquet
+    log-roll-interval: 3600000
+  }
+
 }
 ```
 
-This configuration defines 5 attribute families. Three attribute families - namely `user-commit-log`, `user-random-access` and `user-events-random-access` define families for entity `user`. The first one - `user-commit-log` is the _primary_ storage of all attributes of this entity (defined by the wildcard character `*`). The family is mapped onto Kafka topic `user-topic` that is defined in cluster which can be accessed using `kafka-broker:9042` endpoint. Note that the form of URI that identifies the storage (Apache Kafka, address of endpoint and name of topic) is defined by an appropriate IO module, that has to be added to the classpath during runtime. One of the possible modules is `cz.o2.proxima:proxima-direct-io-kafka`, which is part of the Direct Data operator. We will talk more about the details in chapter [Data operators]({{< relref "/book/operators" >}}).
+### Primary vs. Replica Families
 
-The next attribute family is `user-random-access` which defines additional storage for attributes `details` and `preferences` of entity `user`. The primary family for these attributes is already defined, so this family has to be marked as `replica`. The family will use Apache Cassandra for storage, which will be accessed by seed `cassandra-seed:9042` and the data will be stored in table `user_table`. Note again, that how this will map onto the specific storage has to be defined by a dependency, in this case this could be `cz.o2.proxima:proxima-direct-io-cassandra`, which also defines how to construct the tables. In the default setting, the table should be defined with three columns - `user`, `details` and `preferences`. These columns will then map on key (name) of the entity user, and the respective attributes. The actual details of specific IO modules will be documented separately.
+| `type` | Semantics |
+| ------ | --------- |
+| `primary` | The authoritative family that receives application writes first and acknowledges them to the caller. Every non-disabled attribute must belong to **exactly one** writable primary family. If an attribute also has one or more `replica` families, its `primary` family **must** support `commit-log` access so `ReplicationController` can consume it. |
+| `replica` | A derived storage asynchronously populated from the primary commit log by `ReplicationController`. Multiple replicas can coexist independently for the same attribute (e.g., Cassandra for serving + GCS Parquet for batch analytics + Elasticsearch for search). |
 
-The last attribute family of `user` entity is `user-events-random-access`, which is another `replica` family with Apache Cassandra as storage. In this case, the family will store a _wildcard attribute_. Such attribute has to store the _suffix_ of the attribute to be able to restore it on reads. The `event.*` can represent a set of attributes that are distinguished by timestamp, so a valid option might be `event.1234567890000`, which defines an event that occured at timestamp 1234567890000. Therefore the definition of the storage URI contains names `primary` and `secondary` columns, that will hold the key and suffix of the attribute, respecively.
+### Access Tags (`access`)
 
-The last two families - namely `product-commit-log` and `event-commit-log` - define two primary families for entities `product` and `event`, respectively. Note that every attribute of each entity has to have a primary attribute family, otherwise parsing the configuration results in an error.
+The `access` field accepts a single string, a comma-separated string, or a HOCON array combining any of the following tags (parsed by [`AccessType`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/storage/AccessType.html)):
 
-## Selecting what to replicate
+| Tag | Meaning |
+| --- | ------- |
+| `commit-log` | Supports streaming observation via `CommitLogReader` / `BeamDataOperator.getStream`. |
+| `state-commit-log` | Implies `commit-log`; indicates the log retains full compacted state suitable for reconstructing a table snapshot. |
+| `random-access` | Supports point `get` and wildcard prefix scans via `RandomAccessReader`. |
+| `list-primary-key` | Supports enumerating entity keys via `RandomAccessReader.listEntities`. |
+| `batch-updates` | Supports reading historical time-partitioned update logs via `BatchLogReader` / `BeamDataOperator.getBatchUpdates`. |
+| `batch-snapshot` | Supports reading a full compacted snapshot via `BatchLogReader` / `BeamDataOperator.getBatchSnapshot`. |
+| `cached-view` | Supports materializing an in-memory partitioned `CachedView` over the commit log. |
+| `read-only` | Prevents writes to this family (e.g., external Kafka topic regexes or read-only views populated by another pipeline). |
+| `write-only` | Prevents reads from this family (e.g., export sinks like Elasticsearch or audit tables). |
 
-A replica attribute family might also specify an optional `filter`, which will then replicate only updates that match the filtering logic. This can be declared as in the following example configuration:
+See [Supported IO modules]({{< relref "/book/supported-io" >}}) for the exact URI syntax and configuration options of every built-in storage backend.
+
+## Filtering Replicated Updates (`filter`)
+
+A replica attribute family can define an optional `filter` implementing [`StorageFilter`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/storage/StorageFilter.html) so only matching elements are replicated to that storage:
+
+```hocon
+attributeFamilies {
+  user-event-history-store {
+    entity: event
+    attributes: [ "data" ]
+    storage: "cassandra://cassandra-seed:9042/eshop.user_event/"
+    filter: cz.o2.proxima.example.EventHistoryFilter
+    type: replica
+    access: write-only
+  }
+}
 ```
-    # store incoming events to user's history
-    user-event-history-store {
-      entity: event
-      attributes: [ "data" ]
-      storage: "cassandra://"${cassandra.seed}/${cassandra.user-event-table}/
-      # this is filtering condition, we want to select only some events
-      filter: cz.o2.proxima.example.EventHistoryFilter
-      type: replica
-      # do not use this family for reading, we are using it for export only
-      access: write-only
-    }
+
+```java
+public class EventHistoryFilter implements StorageFilter {
+  private static final long serialVersionUID = 1L;
+
+  @Override
+  public boolean apply(StreamElement ingest) {
+    // Only replicate non-delete events that match business criteria
+    return !ingest.isDelete();
+  }
+}
 ```
 
-The filter must implement [StorageFilter](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/storage/StorageFilter.html) interface.
+## Disabling a Family (`disabled`)
 
-With this high-level description of entities and attribute families, we are ready to see how will this definition by actually used to access the data and to ensure eventual consistency between primary and replica storages. Let's first see the latter described in [Replication]({{< relref "/book/replication" >}}).
+Any attribute family can be temporarily excluded from loading by setting `disabled: true`. This is handy when overriding a shared `reference.conf` in environment-specific `application.conf` files (for example, disabling an archive replica in a staging environment).
+
+## Partitioners
+
+Commit logs route each `StreamElement` to a partition using a [`Partitioner`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/storage/commitlog/Partitioner.html) configured via the `partitioner` property:
+
+```hocon
+event-commit-log {
+  entity: event
+  attributes: [ "*" ]
+  storage: "kafka://kafka-broker:9092/event-topic"
+  type: primary
+  access: commit-log
+  partitioner: cz.o2.proxima.core.storage.commitlog.KeyAttributePartitioner
+}
+```
+
+Built-in partitioners in `proxima-core`:
+- `KeyPartitioner` (default) — hashes `element.getKey()` so all attributes of the same entity key land in the same partition.
+- `KeyAttributePartitioner` — hashes `(key, attribute)` to spread high-cardinality wildcard attributes of a single entity key across partitions.
+- `FirstPartitionPartitioner` — routes all elements to partition `0` (useful for single-partition control topics).
+
+## Watermarks and Throughput Limiters
+
+Streaming commit log readers (`CommitLogReader`) track event-time progress using pluggable watermarks configured under the `watermark.` prefix inside the attribute family:
+
+- `watermark.estimator-factory`: Class implementing `WatermarkEstimatorFactory`. Built-in options in `proxima-direct-core`:
+  - `BoundedOutOfOrdernessWatermarkEstimator.Factory`
+  - `UnboundedOutOfOrdernessWatermarkEstimator.Factory`
+  - `ProcessingTimeWatermarkEstimator.Factory`
+  - `MinimalPartitionWatermarkEstimator.Factory`
+- `watermark.idle-policy-factory`: Class implementing `WatermarkIdlePolicyFactory` to advance watermarks on idle partitions:
+  - `NotProgressingWatermarkIdlePolicy.Factory`
+  - `ProcessingTimeShiftingWatermarkIdlePolicy.Factory`
+  - `SkewedProcessingTimeIdlePolicy.Factory`
+
+To throttle consumption rates (for example, aligning replay speed with a downstream watermark), configure a `ThroughputLimiter` under `direct.throughput-limiter.<family-name>` with `class` set to a `ThroughputLimiter` implementation (such as `GlobalWatermarkThroughputLimiter` paired with `FlinkGlobalWatermarkTracker` or `ZKGlobalWatermarkTracker`).
+
+With entities and attribute families defined, proceed to [Supported IO modules]({{< relref "/book/supported-io" >}}) for connector details, or [Replication]({{< relref "/book/replication" >}}) to see how Proxima maintains eventual consistency across families.

@@ -1,205 +1,225 @@
+---
+headless: false
+draft: false
+title: "ACID Transactions"
+---
+
 # ACID Transactions
 
-[ACID transactions](https://en.wikipedia.org/wiki/ACID) were added to the platform based on [design document](https://docs.google.com/document/d/1yPKIczGfi8tit3U89OJS9wEtCc8nIhL6VI6c35lYVhw/edit?usp=sharing). This document will describe the current implementation.
+Proxima supports distributed [ACID transactions](https://en.wikipedia.org/wiki/ACID) with **serializable** isolation level based on the [Proxima Transactions design document](https://docs.google.com/document/d/1yPKIczGfi8tit3U89OJS9wEtCc8nIhL6VI6c35lYVhw/edit?usp=sharing).
 
+## Transaction Modes
 
-## Setting up transaction support
+Each attribute in your model can declare a `transactional` mode corresponding to [`TransactionMode`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/repository/TransactionMode.html):
 
-In order to use ACID transactions a few modifications to the definition of configuration file passed to the [Repository](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/repository/Repository.html) is needed.
+| Mode | Scope |
+| ---- | ----- |
+| `none` (default) | No transactional guarantees. |
+| `attribute` | Colliding writes within the same attribute are rejected. |
+| `key` | Transactions scoped to a single entity key of a single entity. |
+| `entity` | Transactions spanning multiple keys of a single entity type. |
+| `all` | Global ACID consistency across arbitrary keys and entities. |
 
-### Marking attribute as ACID
-```
- entities {
-   gateway: {
-     attributes: {
-       status: {
-         scheme: bytes
-         transactional: all
-         manager: gateway-transaction-commit-log
-       }
-       ...
-     }
-   }
- }
+> **Current Server Support:** `TransactionManagerServer` currently supports `all` and `none` (`TransactionMode.ALL` and `TransactionMode.NONE`). Declaring other modes will throw `UnsupportedOperationException` when starting `TransactionManagerServer`.
 
- attributeFamilies {
-   gateway-transaction-commit-log {
-     entity: _transaction
-     attributes: [ "request.*", "response.*", "state" ]
-     storage: "kafka://FIXME/topic"
-     type: primary
-     access: [ commit-log, state-commit-log, cached-view ]
-   }
+## Configuring Transaction Support
 
-   transactions-commit {
-     entity: _transaction
-     attributes: [ "commit" ]
-     storage: "kafka://FIXME/transactions-commit"
-     type: primary
-     access: commit-log
-   }
- }
-```
+Enabling transactions requires:
+1. Marking transactional attributes with `transactional: all` and associating them with transaction manager family/families via `manager`.
+2. Defining commit-log attribute families for the built-in system entity `_transaction` (`request.*`, `response.*`, `state`, and `commit`).
+3. Ensuring a transaction serializer scheme is on the classpath (`proxima-scheme-proto` is recommended; `java:` from `proxima-core` also provides a fallback, or you can configure `transactions.scheme-provider` explicitly).
+4. If persisting transactional attributes to HBase or Bigtable, append `?v=2` to the storage URI so the storage preserves `StreamElement.getSequentialId()`.
 
-An attribute needs to get `transactional` field, which should be set to `all`, currently. This might be extended in future, currently this implies global ACID consistency of the attribute. Another option defines configuration of _transaction manager_, namely up to three _[attribute families](http://localhost:1313/book/storages/#mapping-of-attributes-to-storages)_ for attributes `request.*`, `response.*` and `state` of entity `_transaction` (defined in `gateway-transaction-commit-log` above). The attribute family for `transaction.state` MUST have `access` `[commit-log, state-commit-log, cached-view]`. There also MUST be a single attribute family (commit-log) for attribute `commit` of `_transaction`. This is the family `transactions-commit` above.
+### Minimal Single-Topic Manager Configuration
 
-A more scalable definition will define separate family for each purpose, e.g.:
-```
- entities {
-   gateway {
-     "user.*": {
-       scheme: bytes
-       transactional: all
-       manager: [ all-transaction-commit-log-request, all-transaction-commit-log-response, all-transaction-commit-log-state ]
-     }
-     ...
-   }
- }
+```hocon
+entities {
+  gateway {
+    attributes {
+      status {
+        scheme: bytes
+        transactional: all
+        manager: gateway-transaction-commit-log
+      }
+      intField {
+        scheme: integer
+        transactional: all
+        manager: gateway-transaction-commit-log
+      }
+      "device.*" {
+        scheme: bytes
+        transactional: all
+        manager: gateway-transaction-commit-log
+      }
+    }
+  }
+}
 
- attributeFamilies {
-   all-transaction-commit-log-request {
-     entity: _transaction
-     attributes: [ "request.*" ]
-     storage: "kafka://BROKERS/request-topic"
-   }
+attributeFamilies {
+  gateway-transaction-commit-log {
+    entity: _transaction
+    attributes: [ "request.*", "response.*", "state" ]
+    storage: "kafka://kafka-broker:9092/gateway-transactions"
+    type: primary
+    access: [ commit-log, state-commit-log, cached-view ]
+  }
 
-   all-transaction-commit-log-response {
-     entity: _transaction
-     attributes: [ "response.*" ]
-     storage: "kafka://BROKERS/response-topic"
-   }
-
-   all-transaction-commit-log-state {
-     entity: _transaction
-     attributes: [ "state" ]
-     storage: "inmem://BROKERS/state-topic"
-     # access will be derived automatically
-   }
-
-   transactions-commit {
-     entity: _transaction
-     attributes: [ "commit" ]
-     storage: "kafka://BROKERS/transactions-commit"
-     type: primary
-     access: commit-log
-   }
- }
+  transactions-commit {
+    entity: _transaction
+    attributes: [ "commit" ]
+    storage: "kafka://kafka-broker:9092/transactions-commit"
+    type: primary
+    access: commit-log
+  }
+}
 ```
 
-Once this definition is in place, Proxima will use workflow described below to ensure ACID guarantees on read and writes on affected attributes.
+> **Important:** The attribute family holding `_transaction.state` **must** include `[ commit-log, state-commit-log, cached-view ]` access (backed by a compacted Kafka topic in production), and there **must** be a primary `commit-log` family for `_transaction.commit`.
 
-## Using transaction API
+### Scalable Split-Topic Manager Configuration
 
-Currently, ACID transactions have support only when using [DirectDataOperator]({{< relref "/book/operators/direct" >}}) (either directly or by using wrappers, e.g. in [BeamDataOperator]({{< relref "/book/operators/beam" >}}) with IO provided by direct).
+For production workloads, split `request.*`, `response.*`, and `state` into dedicated topics so the compacted `state` topic stays small while high-volume `request.*` and `response.*` topics use short retention:
 
-The API is generally based on a [Transaction](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/transaction/TransactionalOnlineAttributeWriter.Transaction.html) object, which provides all the necessary communications between the transaction manager and other parts of the system. Let's see a simple code which executes a transaction:
+```hocon
+entities {
+  gateway {
+    attributes {
+      "user.*" {
+        scheme: bytes
+        transactional: all
+        manager: [
+          all-transaction-request,
+          all-transaction-response,
+          all-transaction-state
+        ]
+      }
+    }
+  }
+}
+
+attributeFamilies {
+  all-transaction-request {
+    entity: _transaction
+    attributes: [ "request.*" ]
+    storage: "kafka://kafka-broker:9092/tx-request"
+  }
+
+  all-transaction-response {
+    entity: _transaction
+    attributes: [ "response.*" ]
+    storage: "kafka://kafka-broker:9092/tx-response"
+  }
+
+  all-transaction-state {
+    entity: _transaction
+    attributes: [ "state" ]
+    storage: "kafka://kafka-broker:9092/tx-state"
+    # access defaults automatically to [ commit-log, state-commit-log, cached-view ]
+  }
+
+  transactions-commit {
+    entity: _transaction
+    attributes: [ "commit" ]
+    storage: "kafka://kafka-broker:9092/tx-commit"
+    type: primary
+    access: commit-log
+  }
+}
+```
+
+## Using the Transaction API
+
+Transactions are supported through [`DirectDataOperator`]({{< relref "/book/operators/direct" >}}) (and transitively via [`ProximaIO.write`]({{< relref "/book/operators/beam#writing-data-with-proximaio" >}}) and [gRPC `RetrieveService`/`IngestService`]({{< relref "/book/rpc#acid-transactions-over-grpc" >}})).
+
+The API centers on [`TransactionalOnlineAttributeWriter.Transaction`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/transaction/TransactionalOnlineAttributeWriter.Transaction.html). Because Proxima uses optimistic concurrency control with serializable conflict detection, execute transactional logic inside a retry loop that restarts on `TransactionRejectedException`:
+
 ```java
-
-// create Repository from test resource
 Repository repo =
     Repository.ofTest(
         ConfigFactory.parseResources("test-transactions.conf").resolve());
 
-// create DirectDataOperator
 DirectDataOperator direct = repo.getOrCreateOperator(DirectDataOperator.class);
 
-// retrieve some entity and some attributes
-// this would be done via compiled model in production environment
 EntityDescriptor gateway = repo.getEntity("gateway");
-
-// retrieve two fields
 Regular<Integer> intField = Regular.of(gateway, gateway.getAttribute("intField"));
 Wildcard<?> device = Wildcard.of(gateway, gateway.getAttribute("device.*"));
 
-Optional<OnlineAttributeWriter> maybeWriter = direct.getWriter(intField);
-Optional<RandomAccessReader> maybeReader = direct.getRandomAccess(device);
+OnlineAttributeWriter writer = direct.getWriter(intField).orElseThrow();
+RandomAccessReader reader = direct.getRandomAccess(device).orElseThrow();
 
-// sanity check
-Preconditions.checkArgument(maybeWriter.isPresent());
-Preconditions.checkArgument(maybeReader.isPresent());
-
-// get reader and writer
-OnlineAttributeWriter writer = maybeWriter.get();
-RandomAccessReader reader = maybeReader.get();
-
-// we use transactions, so we get transactional writer
 Preconditions.checkState(writer.isTransactional());
 
 String gatewayId = "gw1";
 
-// need to loop, so we can restart transaction in case
-// of inconsistency detected
 while (true) {
-
-  // create transaction
   try (Transaction transaction = writer.transactional().begin()) {
 
-    // read devices associated with gateway and store them to list
+    // 1. Read inputs participating in the transaction
     List<KeyValue<?>> kvs = new ArrayList<>();
     reader.scanWildcard(gatewayId, device, kvs::add);
 
-    // notify the transaction manager of what we've read
-    transaction.update(KeyAttributes.ofWildcardQueryElements(gateway, gatewayId, device, kvs));
+    // 2. Register all read inputs with the transaction manager
+    transaction.update(
+        KeyAttributes.ofWildcardQueryElements(gateway, gatewayId, device, kvs));
 
-    // write number of devices to the 'intField'
-    StreamElement upsert =
-        intField.upsert(
-            gatewayId, 1L /* will be replaced by the transaction coordinator */, kvs.size());
+    // 3. Prepare transactional outputs (sequentialId is assigned by the coordinator)
+    StreamElement upsert = intField.upsert(
+        gatewayId, 1L, kvs.size());
 
-    // commit and wait for confirmation
+    // 4. Commit and await confirmation
     BlockingQueue<Pair<Boolean, Throwable>> result = new ArrayBlockingQueue<>(1);
     transaction.commitWrite(
         Collections.singletonList(upsert),
-        (succ, exc) -> {
-          result.offer(Pair.of(succ, exc));
-        });
+        (succ, exc) -> result.offer(Pair.of(succ, exc)));
 
-    // synchornous waiting, try to avoid this in production and process results
-    // asynchronously
+    // Synchronous wait shown for simplicity; prefer async callbacks in production
     Pair<Boolean, Throwable> taken = ExceptionUtils.uncheckedFactory(result::take);
     if (!taken.getFirst()) {
-      // some error occurred
       if (taken.getSecond() instanceof TransactionRejectedException) {
-        // transaction was rejected, need to restart it
+        // Optimistic conflict detected: re-read state and retry
         continue;
       }
-      // some other error
-      throw new IllegalStateException(taken.getSecond());
+      throw new IllegalStateException("Transaction failed", taken.getSecond());
     }
 
-    // success
+    // Committed successfully
     break;
   }
 }
 ```
 
-## Transaction workflow
+For transactions spanning multiple attributes that do not share a single primary writer, obtain a global transactional writer via `direct.getGlobalTransactionWriter()`. When reading transactional attributes from a `CachedView`, `direct.getCachedView(...)` automatically wraps the view in a `TransactionalCachedView`.
 
-The current architecture is illustrated on the following figure:
+## Transaction Workflow & Architecture
+
 <img src="../../images/transactions/transactions.png" />
 
-The transaction support needs definiton of 4 _[commit logs](http://localhost:1313/book/storages/#commit-log)_:
- * request
- * response
- * commit
- * state
+Transaction coordination relies on four [commit logs]({{< relref "/book/storages#commit-log" >}}):
+- **`request.*`** — client transaction lifecycle messages (`OPEN`, `UPDATE`, `COMMIT`, `ROLLBACK`)
+- **`response.*`** — coordinator acknowledgements and conflict rejections routed back to clients
+- **`state`** — compacted log of active/committed transaction states and latest sequential IDs per key-attribute
+- **`commit`** — atomic commit log carrying accepted outputs, state transitions, and client responses
 
-Proxima provides _[serializable](https://en.wikipedia.org/wiki/Isolation_(database_systems)#Serializable)_ isolation level on transactions by assigning each transaction an incremental _sequential ID_. This is assigned automatically to all writes in the same transaction and sub-sequently is used to check if concurrently executed transaction has conflicts (and need to be rejected) or not.
+Proxima guarantees **serializable** isolation by assigning each committed transaction a monotonically increasing **`sequentialId`**, which is stamped onto every output `StreamElement` written by that transaction. Whenever a client calls `transaction.update(...)` with the `KeyAttribute`s (and observed sequential IDs) it read and subsequently calls `transaction.commitWrite(...)`, the transaction manager validates that none of the input keys were modified by a newer committed transaction:
 
-The [TransactionalOnlineAttributeWriter](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/transaction/TransactionalOnlineAttributeWriter.html) creates transaction after first call to [#update](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/transaction/TransactionalOnlineAttributeWriter.Transaction.html#update(java.util.List)). This results in sending a [Request](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/transaction/Request.html) to transaction manager notifying it about new transaction with a set of inputs. The manager updates state of the transaction and returns response.
+1. On first `update(...)` (or `commitWrite(...)`), [`TransactionalOnlineAttributeWriter`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/transaction/TransactionalOnlineAttributeWriter.html) sends a [`Request`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/transaction/Request.html) to `_transaction.request.*`.
+2. The transaction manager checks conflicts against its in-memory/cached `state` and emits a [`Commit`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/transaction/Commit.html) to `_transaction.commit`.
+3. The [Replication controller]({{< relref "/book/replication" >}}) consumes `_transaction.commit` via the built-in `TransactionCommitTransformation` and atomically fans out:
+   - the accepted data writes to target entity primary commit logs,
+   - updated transaction state records to `_transaction.state`, and
+   - [`Response`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/transaction/Response.html) messages to `_transaction.response.*` notifying the waiting client.
+4. If a conflict occurred, the client's callback receives [`TransactionRejectedException`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/transaction/TransactionalOnlineAttributeWriter.TransactionRejectedException.html) so the application can safely retry.
 
-To ensure eventual consistency of the process (which is essential to ensure ACID guarantees even in case of failures), the manager must return responses via _[replication controller]({{< relref "/book/replication/" >}})_. This ensures consistency between returned response and state of the transaction.
+## Runtime Components
 
-After the client reads all the data (and for each read or set of reads call the [#update](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/transaction/TransactionalOnlineAttributeWriter.Transaction.html#update(java.util.List)) method), the client computes outputs (according to its business logic) and call [#commitWrite](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/transaction/TransactionalOnlineAttributeWriter.Transaction.html#commitWrite(java.util.List,cz.o2.proxima.direct.core.CommitCallback)).
+Running ACID transactions requires two runtime services:
 
-The write is (asynchronously) confirmed either as successful, or with a Throwable instance that was caught during processing. The important one is [TransactionRejectedException](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/transaction/TransactionalOnlineAttributeWriter.TransactionRejectedException.html) which signals that the transaction run on data that violated the ACID properties and need to be re-executed.
-
-## Runtime components
-
-As mentioned above, the process of ensuring ACID transactions consists of two runtime components:
- * transaction manager, which is generally a streaming data pipeline, which transforms [Requests](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/transaction/Request.html) to [Commits](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/core/transaction/Commit.html) written to the `_transaction.commit` attribute.
- * replication controller, which accepts a special transformation transforming `Commit` to outputs, responses and state updates in eventually consistent manner.
-
-Currently, both these parts have implementations in the direct module, the former in [TransactionManagerServer](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/transaction/manager/TransactionManagerServer.html) and the latter in [ReplicationController](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/server/ReplicationController.html).
-
-The direct version of transaction manager (`TransactionManagerServer`) works by using `CommitLogReader` to read `Requests` and - by nature of the `DirectDataOperator` - is single process. It is possible to have multiple instances of the server, but at a single moment, only one is _active_ and all others are _spare_ instances waiting for failover. In the future, more scalable versions of the manager should be implemented (e.g. using the [BeamDataOperator](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/transaction/manager/TransactionManagerServer.html)).
+1. **Transaction Manager Server** (`cz.o2.proxima:proxima-direct-transaction-manager`, main class [`TransactionManagerServer`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/transaction/manager/TransactionManagerServer.html)):
+   - Consumes `_transaction.request.*` and writes decisions to `_transaction.commit`.
+   - Runs in active/standby mode (multiple instances can be deployed for automatic failover, with one active leader processing requests at a time).
+   ```bash
+   java -cp my-proxima-tx-manager.jar \
+       cz.o2.proxima.direct.transaction.manager.TransactionManagerServer
+   ```
+2. **Replication Controller** (`cz.o2.proxima:proxima-ingest-server-grpc`, main class [`ReplicationController`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/server/ReplicationController.html)):
+   - Runs `TransactionCommitTransformation` to apply committed transactions to target primary families, `_transaction.state`, and `_transaction.response.*`, and replicates updates onward to all replica storages.

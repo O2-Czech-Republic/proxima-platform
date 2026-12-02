@@ -1,182 +1,267 @@
+---
+headless: false
+draft: false
+title: "Direct Data Operator"
+---
+
 # Direct Data Operator
-The [DirectDataOperator](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/DirectDataOperator.html) is used to access data stored in the Proxima Platform using _direct_ access from a JVM process. This uses objects defined by the operator itself, namely the following:
- * [CommitLogReader](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/commitlog/CommitLogReader.html)
- * [RandomAccessReader](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/randomaccess/RandomAccessReader.html)
- * [BatchLogReader](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/batch/BatchLogReader.html)
- * [CachedView](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/view/CachedView.html)
- * [OnlineAttributeWriter](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/OnlineAttributeWriter.html)
- * [BulkAttributeWriter](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/BulkAttributeWriter.html)
 
-These objects provide access to the data in the following ways:
- * `CommitLogReader` reads data from commit-log (streaming) fashion (e.g. Kafka)
- * `RandomAccessReader` reads data from random access storage (e.g. Cassandra)
- * `BatchLogReader` reads data from either a blob store (e.g. S3) or from random access database (e.g. Cassandra) in a form of global scan
- * `CachedView` provides way to reduce commit-log (Kafka) to a locally stored cache for random-access
- * `OnlineAttributeWriter` is used to write to _attribute families_ that store data to storages supporting online append (e.g. Kafka, Cassandra, HBase)
- * `BulkAttributeWriter` is used to write to _attribute families_ that store data to storages supporting bulk import (e.g. S3, HBase)
+[`DirectDataOperator`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/DirectDataOperator.html) (module `cz.o2.proxima:proxima-direct-core`) provides low-latency, direct JVM access to storages configured in your `Repository`. It powers microservices, `IngestServer`, `ReplicationController`, `TransactionManagerServer`, and serves as the underlying IO engine for both `BeamDataOperator` and `proxima-flink-core`.
 
-## Creating the operator
+## Core Primitives
 
-A `DirectDataOperator` is created as all other operators by. We will use model defined in [test-readme.conf](https://github.com/O2-Czech-Republic/proxima-platform/blob/master/core/src/test/resources/test-readme.conf). The file defines a data model for an eshop with entities `user` (for defining properties of users), `product` (defines product) and `event`, which defines data that occurs on the site (e.g. impression, click, add to cart, ...):
+| Interface | Role | Typical Backends |
+| --------- | ---- | ---------------- |
+| [`OnlineAttributeWriter`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/OnlineAttributeWriter.html) | Asynchronous single-record writes (upserts, deletes, wildcard deletes) | Kafka, Pub/Sub, Cassandra, HBase, Bigtable, Elasticsearch, JDBC, HTTP |
+| [`BulkAttributeWriter`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/BulkAttributeWriter.html) | Watermark-driven batched file uploads with rollback support | GCS, S3, HDFS/Hadoop, Pub/Sub bulk |
+| [`CommitLogReader`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/commitlog/CommitLogReader.html) | Unbounded/bounded streaming observation with offset confirmation and watermarks | Kafka, Pub/Sub, WebSocket, InMem |
+| [`RandomAccessReader`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/randomaccess/RandomAccessReader.html) | Low-latency point lookups (`get`), wildcard prefix scans (`scanWildcard`), and key listings | Cassandra, HBase, Bigtable, JDBC, InMem |
+| [`BatchLogReader`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/batch/BatchLogReader.html) | Partitioned historical update scans and full snapshot scans | GCS, S3, HDFS/Hadoop, Cassandra, HBase, Bigtable, JDBC |
+| [`CachedView`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/view/CachedView.html) | In-memory materialized random-access cache backed by a compacted commit log | Kafka (compacted topic), InMem |
+
+## Creating the Operator
+
+Using the e-commerce model (`test-readme.conf`) with a generated [`Model`]({{< relref "/book/generator" >}}):
+
 ```java
 Repository repo = Repository.of(ConfigFactory.load("test-readme.conf").resolve());
-DirectDataOperator direct = repo.getOrCreateDataOperator(DirectDataOperator.class);
-```
-
-
-If we use the [code generator]({{< relref "/book/generator/" >}}), then we can also create the class that will hold our typed attributes:
-```java
 Model model = Model.wrap(repo);
+DirectDataOperator direct = repo.getOrCreateOperator(DirectDataOperator.class);
 ```
 
-## Writing data
+You can optionally supply a custom `ExecutorService` factory when creating the operator:
 
-When we have instance of the operator, we can start accessing data defined in the `Repository`:
 ```java
-Optional<OnlineAttributeWriter> maybeWriter =
-    direct.getWriter(model.getEvent().getDataDescriptor());
+DirectDataOperator direct = repo.getOrCreateOperator(
+    DirectDataOperator.class,
+    op -> op.withExecutorFactory(() -> Executors.newFixedThreadPool(8)));
+```
 
-// we should have the writer,
-// otherwise it is error in the definition of the model
-Preconditions.checkState(maybeWriter.isPresent());
+Call `direct.close()` on application shutdown to close all open writers, readers, and thread pools.
 
-OnlineAttributeWriter writer = maybeWriter.get();
+## Writing Data
 
-// create event describing user 'user' buying product 'product'
+### Online Writes (`OnlineAttributeWriter`)
+
+`direct.getWriter(attributeDescriptor)` returns the `OnlineAttributeWriter` for the attribute's **primary** family (automatically wrapped with thread-safety synchronization if needed, or with `TransactionalOnlineAttributeWriter` if the attribute is transactional):
+
+```java
+OnlineAttributeWriter writer = direct
+    .getWriter(model.getEvent().getDataDescriptor())
+    .orElseThrow(() -> new IllegalStateException("Missing writer for event.data"));
+
 BaseEvent event = BaseEvent.newBuilder()
-    .setProductId("product")
-    .setUserId("user")
+    .setProductId("product-42")
+    .setUserId("user-1")
     .setAction(Action.BUY)
     .build();
 
-// create StreamElement for the event
 StreamElement element = model
     .getEvent()
     .getDataDescriptor()
     .upsert(UUID.randomUUID().toString(), System.currentTimeMillis(), event);
 
-// write the event, will be confirmed asynchronously
+// Write asynchronously; callback fires once persisted in the primary family
 writer.write(
     element,
-    (succ, exc) -> {
-      if (succ) {
+    (success, error) -> {
+      if (success) {
         log.info("Event successfully written.");
       } else {
-        log.warn("Error during writing of element", exc);
+        log.warn("Error writing element {}", element, error);
       }
     });
 ```
-## Reading streaming data
 
-Reading events in streaming fashion is called _observing_ in the platform's terminology. We can observe _commit log_ using `CommitLogReader`.
+Deletes and wildcard deletes use the exact same `writer.write(...)` call with `StreamElement.delete(...)` or `StreamElement.deleteWildcard(...)` (or `descriptor.delete(...)` / `descriptor.deleteWildcard(...)`).
+
+### Bulk Writes (`BulkAttributeWriter`)
+
+Bulk writers (such as GCS, S3, or HDFS) are obtained from the resolved family descriptor (`direct.resolveRequired(family).getWriter().get().bulk()`) and take a `watermark` timestamp alongside each element so the writer knows when time windows can be closed and flushed. On consumer rebalance or failure, call `bulkWriter.rollback()`.
+
+## Reading Streaming Data (`CommitLogReader`)
+
+Consuming a commit log is called _observing_. `CommitLogReader` provides two consumption styles:
+
+- **Named consumer group (`observe` / `observeBulk`)**: Load-balances partitions across all instances sharing the same observer name and persists committed offsets back to the broker (e.g., Kafka consumer group).
+- **Explicit partitions or offsets (`observePartitions` / `observeBulkPartitions` / `observeBulkOffsets`)**: Used by distributed engines (Beam, Flink) or manual partition assignment.
+
 ```java
+CommitLogReader reader = direct
+    .getCommitLogReader(model.getEvent().getDataDescriptor())
+    .orElseThrow(() -> new IllegalStateException("Missing commit log for event.data"));
 
-Optional<CommitLogReader> maybeReader =
-    direct.getCommitLogReader(model.getEvent().getDataDescriptor());
-
-// missing reader is error in the model definition
-Preconditions.checkState(maybeReader.isPresent());
-
-CommitLogReader reader = maybeReader.get();
-
-reader.observe(
-    // name the observer, if multiple observers with the same name exist
-    // the events will be load balanced among them
+ObserveHandle handle = reader.observe(
     "EventsProcessor",
+    Position.NEWEST, // or Position.OLDEST / Position.CURRENT
     new CommitLogObserver() {
       @Override
       public boolean onNext(StreamElement element, OnNextContext context) {
-
         Optional<BaseEvent> maybeEvent =
             model.getEvent().getDataDescriptor().valueOf(element);
 
         if (maybeEvent.isPresent()) {
-          // successfully parsed the event value
-          log.info(
-              "Received event {}",
-              TextFormat.shortDebugString(maybeEvent.get()));
-          // run some logic to handle the event
-          handleEvent(maybeEvent.get(), context);
+          handleEventAsync(maybeEvent.get(), context);
         } else {
           log.warn("Failed to parse value from {}", element);
-          // confirm the element was processed
+          // Always confirm (or nack/fail) so offset progression does not stall!
           context.confirm();
         }
-        /* continue processing */
+        // Return true to continue observing, false to stop
         return true;
       }
 
-      private void handleEvent(BaseEvent event, OnNextContext context) {
-        // do some logic
-        // can be asynchronous
-        executor.submit(
-            () -> {
-              ExceptionUtils.unchecked(() -> TimeUnit.SECONDS.sleep(1));
-              log.info("Event {} processed.", TextFormat.shortDebugString(event));
-              // do not forget to confirm the processing
-              context.confirm();
-            });
+      @Override
+      public boolean onError(Throwable error) {
+        log.error("Commit log error", error);
+        // Return true to retry observation, false to terminate
+        return true;
+      }
+
+      @Override
+      public void onIdle(OnIdleContext context) {
+        log.debug("Consumer idle at watermark {}", context.getWatermark());
+      }
+
+      private void handleEventAsync(BaseEvent event, OnNextContext context) {
+        executor.submit(() -> {
+          try {
+            processEvent(event);
+            // Confirm once processing succeeds
+            context.confirm();
+          } catch (Throwable err) {
+            // Signal failure (or context.nack() to reject without failing)
+            context.fail(err);
+          }
+        });
       }
     });
+
+// Later, when shutting down:
+handle.close();
 ```
 
-## Reading random-access data
+> **Important:** In `CommitLogObserver.onNext`, you **must** invoke `context.confirm()` (or `context.nack()` / `context.fail(Throwable)`) for every received element, either synchronously or from an async worker thread. Failing to confirm blocks offset commits.
 
-If we have some logic for processing events and storing data related to entity `user`, we can read this data using `RandomAccessReader` (e.g. for accessing this data in the UI):
+## Reading Random-Access Data (`RandomAccessReader`)
+
+Use `RandomAccessReader` for point lookups, wildcard prefix scans, and primary-key iteration:
+
 ```java
- Optional<RandomAccessReader> maybeReader =
-     direct.getRandomAccess(model.getUser().getDetailsDescriptor());
- Preconditions.checkState(maybeReader.isPresent());
- RandomAccessReader reader = maybeReader.get();
- String userId = "user";
- Optional<KeyValue<UserDetails>> maybeUserDetails =
-     reader.get(userId, model.getUser().getDetailsDescriptor());
- if (maybeUserDetails.isPresent()) {
-   // process retrieved details
-   // KeyValue extends StreamElement, but is already typed
-   KeyValue<UserDetails> detailsKv = maybeUserDetails.get();
-   // failure to parse would throw exception
-   UserDetails userDetails = detailsKv.getParsedRequired();
+RandomAccessReader reader = direct
+    .getRandomAccess(model.getUser().getDetailsDescriptor())
+    .orElseThrow(() -> new IllegalStateException("Missing random access for user.details"));
 
-   log.info(
-       "Retrieved details {} for user {}",
-       TextFormat.shortDebugString(userDetails),
-       userId);
- } else {
-   log.info("User {} has no details", userId);
- }
+// 1. Point lookup for a scalar attribute
+String userId = "user-1";
+Optional<KeyValue<UserDetails>> maybeDetails =
+    reader.get(userId, model.getUser().getDetailsDescriptor());
+
+maybeDetails.ifPresent(kv -> {
+  UserDetails userDetails = kv.getParsedRequired();
+  log.info("Retrieved details {} for user {}", TextFormat.shortDebugString(userDetails), userId);
+});
+
+// 2. Scan a wildcard attribute with optional pagination (offset + limit)
+RandomAccessReader eventReader = direct
+    .getRandomAccess(model.getUser().getEventDescriptor())
+    .orElseThrow();
+
+List<KeyValue<BaseEvent>> recentEvents = new ArrayList<>();
+eventReader.scanWildcard(
+    userId,
+    model.getUser().getEventDescriptor(),
+    /* offset */ null,
+    /* limit */ 50,
+    recentEvents::add);
+
+// 3. List entity keys (requires family access `list-primary-key`)
+eventReader.listEntities(
+    /* offset */ null,
+    /* limit */ 100,
+    keyPair -> log.info("Entity key: {}", keyPair.getSecond()));
 ```
 
-## Reading batch data
-By analogy with `CommitLogReader`, `BatchLogReader` provides access to data stored in _attribute families_ with access `batch-updates` or `batch-snapshot`. The `DirectDataOperator` is in these cases used mostly in other operators ([Beam]({{< relref "/book/operators/beam/" >}}), [Flink]({{< relref "/book/operators/flink/" >}})) for batch processing.
+When attributes of an entity live across multiple random-access families, `direct.getRandomAccess(attr1, attr2, ...)` automatically composes a unified reader (backed by `MultiAccessBuilder`).
 
-## Creating cached view
-Data stored in commit-log can be used for random access lookup (under some additional constraints, i.e. the implementation of the commit-log contains all the historical data in some compacted form). When we have such commit log implementation (Kafka with compacted topic), we can cache the topic to get the random access view:
+## Reading Batch Data (`BatchLogReader`)
+
+`BatchLogReader` reads historical updates (`batch-updates`) or table snapshots (`batch-snapshot`) across partitions:
+
 ```java
-Optional<CachedView> maybeView =
-    direct.getCachedView(model.getUser().getDetailsDescriptor());
+AttributeDescriptor<BaseEvent> eventData = model.getEvent().getDataDescriptor();
+BatchLogReader batchReader = direct
+    .getBatchLogReader(eventData)
+    .orElseThrow(() -> new IllegalStateException("Missing batch reader for event.data"));
 
-if (maybeView.isEmpty()) {
-  log.warn(
-      "There must be family with access 'cached-view' defined.");
-} else {
-  CachedView view = maybeView.get();
-  // read all partitions of the underlying storage
-  // can be used to select only a subset of partitions
+long endStamp = System.currentTimeMillis();
+long startStamp = endStamp - TimeUnit.DAYS.toMillis(1);
 
-  // this call will block until the data is cached
-  view.assign(view.getPartitions());
+// Discover partitions intersecting the requested time range
+List<Partition> partitions = batchReader.getPartitions(startStamp, endStamp);
 
-  // read the user details
-  String userId = "user";
-  Optional<KeyValue<UserDetails>> maybeDetails =
-      view.get("user", model.getUser().getDetailsDescriptor());
-  if (maybeDetails.isPresent()) {
-    log.info(
-        "Have details {} for user {}",
-        maybeDetails.get().getParsedRequired(), userId);
-  } else {
-    log.info("User {} has no details", userId);
-  }
-}
+CountDownLatch done = new CountDownLatch(1);
+cz.o2.proxima.direct.core.batch.ObserveHandle handle = batchReader.observe(
+    partitions,
+    Collections.singletonList(eventData),
+    new BatchLogObserver() {
+      @Override
+      public boolean onNext(StreamElement element, OnNextContext context) {
+        eventData.getValueSerializer()
+            .deserialize(element.getValue())
+            .ifPresent(e -> log.info("Historical event {}: {}", element.getKey(), e));
+        return true;
+      }
+
+      @Override
+      public void onCompleted() {
+        done.countDown();
+      }
+
+      @Override
+      public boolean onError(Throwable error) {
+        log.error("Batch scan failed", error);
+        done.countDown();
+        return false;
+      }
+    });
+
+done.await();
+handle.close();
+```
+
+For large-scale distributed batch processing, prefer [`BeamDataOperator`]({{< relref "/book/operators/beam" >}}), which parallelizes `BatchLogReader` partitions across cluster workers automatically.
+
+## Creating a Cached View (`CachedView`)
+
+When an attribute family is backed by a compacted `state-commit-log` with `access: [ commit-log, state-commit-log, cached-view ]`, `CachedView` materializes the commit log into local memory for sub-millisecond random-access reads without an external NoSQL database:
+
+```java
+CachedView view = direct
+    .getCachedView(model.getUser().getDetailsDescriptor())
+    .orElseThrow(() -> new IllegalStateException(
+        "Missing family with access 'cached-view' for user.details"));
+
+// Assign partitions and block until initial catch-up completes
+view.assign(view.getPartitions());
+
+String userId = "user-1";
+Optional<KeyValue<UserDetails>> maybeDetails =
+    view.get(userId, model.getUser().getDetailsDescriptor());
+
+maybeDetails.ifPresent(kv ->
+    log.info("Cached details for {}: {}", userId, kv.getParsedRequired()));
+
+// Close when done to stop background consumer threads
+view.close();
+```
+
+## Testing with In-Memory Storage
+
+Add the `proxima-direct-core` test JAR (`classifier = "tests"`) to your test dependencies to enable `inmem://` and `inmem-bulk://` URIs. Every `inmem://` URI supports `commit-log`, `random-access`, `cached-view`, `batch-updates`, `batch-snapshot`, and `list-primary-key`, making fast, deterministic unit tests effortless:
+
+```java
+Repository repo = Repository.ofTest(ConfigFactory.load("test-reference.conf").resolve());
+DirectDataOperator direct = repo.getOrCreateOperator(DirectDataOperator.class);
+// Write via direct.getWriter(...) and immediately assert via direct.getRandomAccess(...)
 ```

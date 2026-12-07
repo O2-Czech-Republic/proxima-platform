@@ -22,6 +22,7 @@ import cz.o2.proxima.direct.core.DirectDataOperator;
 import cz.o2.proxima.internal.com.google.common.collect.Sets;
 import java.net.URI;
 
+/** {@link DataAccessorFactory} for {@code elastic://} and {@code elasticsearch://} URIs. */
 @AutoService(DataAccessorFactory.class)
 public class ElasticsearchStorage implements DataAccessorFactory {
 

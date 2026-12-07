@@ -20,7 +20,7 @@ Proxima decouples storage configuration from storage drivers via `ServiceLoader`
 | Google Cloud Storage | `proxima-direct-io-gcloud-storage` | `gs://` | — | — | Yes (updates) | — | Bulk |
 | Amazon S3 / MinIO | `proxima-direct-io-s3` | `s3://` | — | — | Yes (updates) | — | Bulk |
 | Hadoop / HDFS | `proxima-direct-io-hadoop` / `proxima-direct-io-hdfs` | `hdfs://`, `hadoop:<uri>` | — | — | Yes (updates) | — | Bulk |
-| Elasticsearch | `proxima-direct-io-elasticsearch` | `elastic://`, `elasticsearch://` | — | — | — | — | Online (write-only) |
+| Elasticsearch (7.x / 8.x / 9.x) | `proxima-direct-io-elasticsearch` | `elastic://`, `elasticsearch://` | — | — | — | — | Bulk (write-only) |
 | JDBC (SQL) | `proxima-direct-io-jdbc` | `jdbc://<jdbc-url>` | — | Yes | Yes | — | Online |
 | HTTP / WebSocket / OpenTSDB | `proxima-direct-io-http` | `http(s)://`, `ws(s)://`, `opentsdb://` | `ws(s)` | — | — | — | Online (`http(s)`, `opentsdb`) |
 | Stdout (Debug) | `proxima-direct-core` | `stdout://` | — | — | — | — | Online (write-only) |
@@ -260,9 +260,58 @@ event-s3-archive {
 ### Elasticsearch
 
 - **Module:** `cz.o2.proxima:proxima-direct-io-elasticsearch`
-- **URI Format:** `elasticsearch://<host>:<port>/<index-name>` or `elastic://<host>:<port>/<index-name>`
-- **Capabilities:** **Write-only** (`write-only`, `OnlineAttributeWriter` with internal bulk batching). Ideal as a replicated search index populated by `ReplicationController`.
-- **Key Configuration Options (prefixed with `elasticsearch.`):** `scheme` (`http`/`https`), `batch-size` (default `100`), `bulk-size-mb` (default `10`), `flush-interval-ms`, `concurrent-batch-requests`, `document-formatter` (`DocumentFormatter` class), `connect-timeout-ms`, `socket-timeout-ms`, `keystore-path`, `keystore-password`, `keystore-type`, `truststore-path`, `truststore-password`.
+- **Compatibility:** Supports **Elasticsearch 7.x, 8.x, and 9.x** (via a lightweight version-agnostic HTTP/1.1 `_bulk` NDJSON client with no shaded Elasticsearch client dependencies).
+- **URI Format:** `elasticsearch://<host1[:port],host2[:port]>/<index-or-data-stream>` or `elastic://<host1[:port],host2[:port]>/<index-or-data-stream>` (default port `9200`; multiple comma-separated hosts are load-balanced round-robin with automatic failover).
+- **Capabilities:** **Write-only** (`write-only`, `BulkAttributeWriter` with internal bulk batching, round-robin failover, exponential backoff retries on transient `429`/`502`/`503`/`504` and transport errors, and selective retry of retryable partial bulk failures). Ideal as a replicated search index or data stream populated by `ReplicationController`.
+
+**Configuration Options (all prefixed with `elasticsearch.`):**
+
+| Property | Default | Description |
+| -------- | ------- | ----------- |
+| `elasticsearch.scheme` | `http` | Transport scheme: `http` or `https`. |
+| `elasticsearch.op-type` | `index` | Bulk write operation for upserts: `index` (standard upsert) or `create` (append-only, required for Elasticsearch 8.x/9.x data streams). Returning `null`/empty from `DocumentFormatter.toKey(...)` omits `_id` so Elasticsearch auto-generates IDs. |
+| `elasticsearch.pipeline` | — | Optional Elasticsearch ingest pipeline name passed via `POST /_bulk?pipeline=...`. |
+| `elasticsearch.batch-size` | `100` | Maximum number of buffered operations before flushing a bulk request. |
+| `elasticsearch.bulk-size-mb` | `10` | Maximum buffered NDJSON payload size in MiB before flushing a bulk request. |
+| `elasticsearch.flush-interval-ms` | `0` | Periodic flush interval in ms (`0` disables scheduled flushes). |
+| `elasticsearch.concurrent-batch-requests` | `1` | Maximum concurrent in-flight bulk HTTP requests (`0` executes synchronously on the writer thread; `>= 1` bounds async concurrency). |
+| `elasticsearch.document-formatter` | `DocumentFormatter.Default` | Fully qualified class name implementing `cz.o2.proxima.direct.io.elasticsearch.DocumentFormatter`. |
+| `elasticsearch.connect-timeout-ms` | `5000` | TCP/TLS connection timeout in ms. |
+| `elasticsearch.socket-timeout-ms` | `60000` | Per-request HTTP response timeout in ms. |
+| `elasticsearch.connection-request-timeout-ms` | `10000` | Retained for backwards configuration compatibility. |
+| `elasticsearch.max-retries` | `3` | Maximum retry attempts on connection errors, HTTP `429`/`502`/`503`/`504`, and retryable per-item `429`/`503` partial bulk failures (failing over across configured hosts on each retry). |
+| `elasticsearch.retry-initial-delay-ms` | `100` | Initial exponential backoff delay in ms before the first retry. |
+| `elasticsearch.retry-max-delay-ms` | `10000` | Maximum exponential backoff delay cap in ms. |
+| `elasticsearch.username` / `elasticsearch.password` | — | HTTP Basic authentication credentials (both required when using Basic auth; mutually exclusive with `api-key` and `bearer-token`). |
+| `elasticsearch.api-key` | — | Base64-encoded Elasticsearch API key sent via `Authorization: ApiKey <value>` (mutually exclusive with Basic and Bearer auth). |
+| `elasticsearch.bearer-token` | — | Service account / JWT / OIDC bearer token sent via `Authorization: Bearer <value>` (mutually exclusive with Basic and API key auth). |
+| `elasticsearch.ca-cert-path` | — | Path to a PEM-encoded X.509 CA certificate (such as Elasticsearch 8/9's `http_ca.crt`) used when `scheme: https` (mutually exclusive with `truststore-path`). |
+| `elasticsearch.truststore-path` / `elasticsearch.truststore-password` / `elasticsearch.truststore-type` | — / — / `keystore-type` | Custom truststore file, password, and type (`PKCS12` or `JKS`) for `https` (mutually exclusive with `ca-cert-path`). |
+| `elasticsearch.keystore-path` / `elasticsearch.keystore-password` / `elasticsearch.keystore-type` | — / — / `PKCS12` | Client certificate keystore for mutual TLS (`mTLS`) over `https`. |
+
+```hocon
+event-elasticsearch-replica {
+  entity: event
+  attributes: [ "*" ]
+  storage: "elasticsearch://es-node1:9200,es-node2:9200/proxima-events"
+  type: replica
+  access: write-only
+  elasticsearch {
+    scheme: "https"
+    api-key: ${ELASTIC_API_KEY}
+    ca-cert-path: "/etc/elasticsearch/certs/http_ca.crt"
+    op-type: "create"
+    pipeline: "proxima-ingest"
+    batch-size: 500
+    bulk-size-mb: 5
+    flush-interval-ms: 2000
+    concurrent-batch-requests: 2
+    max-retries: 3
+    retry-initial-delay-ms: 100
+    retry-max-delay-ms: 10000
+  }
+}
+```
 
 ### HTTP, WebSocket & OpenTSDB
 

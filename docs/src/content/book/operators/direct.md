@@ -12,8 +12,8 @@ title: "Direct Data Operator"
 
 | Interface | Role | Typical Backends |
 | --------- | ---- | ---------------- |
-| [`OnlineAttributeWriter`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/OnlineAttributeWriter.html) | Asynchronous single-record writes (upserts, deletes, wildcard deletes) | Kafka, Pub/Sub, Cassandra, HBase, Bigtable, Elasticsearch, JDBC, HTTP |
-| [`BulkAttributeWriter`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/BulkAttributeWriter.html) | Watermark-driven batched file uploads with rollback support | GCS, S3, HDFS/Hadoop, Pub/Sub bulk |
+| [`OnlineAttributeWriter`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/OnlineAttributeWriter.html) | Asynchronous single-record writes (upserts, deletes, wildcard deletes) | Kafka, Pub/Sub, Cassandra, HBase, Bigtable, JDBC, HTTP |
+| [`BulkAttributeWriter`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/BulkAttributeWriter.html) | Batched writes with rollback support (time-windowed blob files or bulk API sinks) | GCS, S3, HDFS/Hadoop, Pub/Sub bulk, Elasticsearch |
 | [`CommitLogReader`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/commitlog/CommitLogReader.html) | Unbounded/bounded streaming observation with offset confirmation and watermarks | Kafka, Pub/Sub, WebSocket, InMem |
 | [`RandomAccessReader`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/randomaccess/RandomAccessReader.html) | Low-latency point lookups (`get`), wildcard prefix scans (`scanWildcard`), and key listings | Cassandra, HBase, Bigtable, JDBC, InMem |
 | [`BatchLogReader`](https://datadrivencz.github.io/proxima-platform/apidocs/cz/o2/proxima/direct/core/batch/BatchLogReader.html) | Partitioned historical update scans and full snapshot scans | GCS, S3, HDFS/Hadoop, Cassandra, HBase, Bigtable, JDBC |

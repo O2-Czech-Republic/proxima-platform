@@ -21,7 +21,6 @@ plugins {
 dependencies {
   api project(path: ':proxima-direct-core')
   implementation "cz.o2.proxima:proxima-vendor:${project.version}"
-  intoShadow project(path: ":proxima-direct-io-elasticsearch-shade", configuration: "shadowJar")
   implementation libraries.slf4j_api
   testImplementation project(path: ':proxima-direct-core', configuration: 'testsJar')
   testImplementation project(path: ':proxima-core', configuration: 'testsJar')
@@ -29,6 +28,7 @@ dependencies {
   testImplementation libraries.junit_jupiter_api
   testImplementation libraries.mockito_core
   testImplementation libraries.slf4j_log4j
+  testImplementation libraries.log4j_core
   compileOnly libraries.auto_service_annotations
   compileAnnotationProcessor libraries.lombok
   annotationProcessor libraries.auto_service
@@ -38,28 +38,6 @@ description = 'cz.o2.proxima:proxima-direct-io-elasticsearch'
 
 test {
   useJUnitPlatform()
-}
-
-enableShadowJar(project) {
-  if (!it.endsWith(".class")) {
-    return true
-  }
-  def allowed = ["cz/o2/proxima", "com/sun", "META-INF"]
-  if (allowed.find { s -> it.startsWith(s) } != null) {
-    return true
-  }
-  def regexes = [~"^[^/]+.class\$"]
-  regexes.find { p -> it =~ p }
-}
-
-shadowJar {
-  ["com.google", "org.apache.commons", "org.apache.http", "org.elasticsearch",
-   "com.fasterxml", "org.joda.time", "net.jpountz", "org.yaml", "joptsimple",
-   "com.github", "com.carrotsearch", "org.apache.lucene", "org.HdrHistogram",
-   "org.tartarus", "org.apache.logging"].each {
-
-    relocate it, "cz.o2.proxima.elasticsearch.shaded.${it}"
-  }
 }
 
 publishArtifacts(project, "default")

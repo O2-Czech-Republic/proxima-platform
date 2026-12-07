@@ -469,7 +469,8 @@ class ElasticsearchBulkClientTest {
     TlsTestMaterials tls = TlsTestMaterials.generate(tempDir);
 
     // 1. Server TLS + client verifying via PEM CA cert + Bearer token
-    HttpsServer pemServer = startHttpsServer(tls, false);
+    List<String> pemAuthHeaders = new CopyOnWriteArrayList<>();
+    HttpsServer pemServer = startHttpsServer(tls, false, pemAuthHeaders);
     try {
       Configuration cfg =
           Configuration.builder()
@@ -481,12 +482,14 @@ class ElasticsearchBulkClientTest {
       try (ElasticsearchBulkClient client = ElasticsearchBulkClient.create(cfg, "")) {
         client.executeBulk(List.of(BulkAction.index("secure-idx", "1", "{\"ok\":1}")));
       }
+      assertEquals(List.of("Bearer service-token-123"), pemAuthHeaders);
     } finally {
       pemServer.stop(0);
     }
 
     // 2. Mutual TLS (server requires client certificate) + Basic Auth
-    HttpsServer mtlsServer = startHttpsServer(tls, true);
+    List<String> mtlsAuthHeaders = new CopyOnWriteArrayList<>();
+    HttpsServer mtlsServer = startHttpsServer(tls, true, mtlsAuthHeaders);
     try {
       Configuration cfg =
           Configuration.builder()
@@ -504,6 +507,8 @@ class ElasticsearchBulkClientTest {
       try (ElasticsearchBulkClient client = ElasticsearchBulkClient.create(cfg, "")) {
         client.executeBulk(List.of(BulkAction.create("secure-ds", "1", "{\"ok\":2}")));
       }
+      assertEquals(1, mtlsAuthHeaders.size());
+      assertTrue(mtlsAuthHeaders.get(0).startsWith("Basic "));
     } finally {
       mtlsServer.stop(0);
     }
@@ -530,7 +535,8 @@ class ElasticsearchBulkClientTest {
     }
   }
 
-  private static HttpsServer startHttpsServer(TlsTestMaterials tls, boolean requireClientAuth)
+  private static HttpsServer startHttpsServer(
+      TlsTestMaterials tls, boolean requireClientAuth, List<String> capturedAuthHeaders)
       throws Exception {
     Configuration serverSslCfg =
         Configuration.builder()
@@ -562,6 +568,7 @@ class ElasticsearchBulkClientTest {
           if (auth == null || auth.isEmpty()) {
             sendJson(exchange, 401, "{\"error\":\"missing auth\"}");
           } else {
+            capturedAuthHeaders.add(auth);
             sendJson(exchange, 200, "{\"took\":1,\"errors\":false,\"items\":[]}");
           }
         });

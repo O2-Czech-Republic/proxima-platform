@@ -91,28 +91,13 @@ class ElasticsearchClientsTest {
         buildAuthorizationHeader(Configuration.builder().bearerToken("my-jwt-token").build()));
 
     // Partial basic auth rejected
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> buildAuthorizationHeader(Configuration.builder().username("elastic").build()));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> buildAuthorizationHeader(Configuration.builder().password("secret").build()));
+    assertInvalidAuth(Configuration.builder().username("elastic").build());
+    assertInvalidAuth(Configuration.builder().password("secret").build());
 
     // Multiple auth mechanisms rejected
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            buildAuthorizationHeader(
-                Configuration.builder()
-                    .username("elastic")
-                    .password("secret")
-                    .apiKey("key")
-                    .build()));
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            buildAuthorizationHeader(
-                Configuration.builder().apiKey("key").bearerToken("token").build()));
+    assertInvalidAuth(
+        Configuration.builder().username("elastic").password("secret").apiKey("key").build());
+    assertInvalidAuth(Configuration.builder().apiKey("key").bearerToken("token").build());
   }
 
   @Test
@@ -122,76 +107,55 @@ class ElasticsearchClientsTest {
         ElasticsearchClients.createSslContext(Configuration.builder().scheme("https").build()));
 
     // Missing keystore file
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            ElasticsearchClients.createSslContext(
-                Configuration.builder()
-                    .scheme("https")
-                    .keystorePath(tempDir.resolve("missing.p12").toString())
-                    .build()));
+    assertInvalidSslContext(
+        Configuration.builder()
+            .scheme("https")
+            .keystorePath(tempDir.resolve("missing.p12").toString())
+            .build());
 
     // Corrupt keystore file
     Path invalidFile = tempDir.resolve("invalid.p12");
     Files.writeString(invalidFile, "not a keystore");
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            ElasticsearchClients.createSslContext(
-                Configuration.builder()
-                    .scheme("https")
-                    .keystorePath(invalidFile.toString())
-                    .build()));
+    assertInvalidSslContext(
+        Configuration.builder().scheme("https").keystorePath(invalidFile.toString()).build());
 
     // Corrupt truststore file
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            ElasticsearchClients.createSslContext(
-                Configuration.builder()
-                    .scheme("https")
-                    .truststorePath(invalidFile.toString())
-                    .build()));
+    assertInvalidSslContext(
+        Configuration.builder().scheme("https").truststorePath(invalidFile.toString()).build());
 
     // Missing PEM CA cert file
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            ElasticsearchClients.createSslContext(
-                Configuration.builder()
-                    .scheme("https")
-                    .caCertPath(tempDir.resolve("missing.crt").toString())
-                    .build()));
+    assertInvalidSslContext(
+        Configuration.builder()
+            .scheme("https")
+            .caCertPath(tempDir.resolve("missing.crt").toString())
+            .build());
 
     // Empty PEM CA cert file
     Path emptyPem = tempDir.resolve("empty.crt");
     Files.writeString(emptyPem, "");
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            ElasticsearchClients.createSslContext(
-                Configuration.builder().scheme("https").caCertPath(emptyPem.toString()).build()));
+    assertInvalidSslContext(
+        Configuration.builder().scheme("https").caCertPath(emptyPem.toString()).build());
 
     // Invalid PEM CA cert file
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            ElasticsearchClients.createSslContext(
-                Configuration.builder()
-                    .scheme("https")
-                    .caCertPath(invalidFile.toString())
-                    .build()));
+    assertInvalidSslContext(
+        Configuration.builder().scheme("https").caCertPath(invalidFile.toString()).build());
 
     // Both truststore and caCert rejected
+    assertInvalidSslContext(
+        Configuration.builder()
+            .scheme("https")
+            .truststorePath(invalidFile.toString())
+            .caCertPath(emptyPem.toString())
+            .build());
+  }
+
+  private static void assertInvalidAuth(Configuration config) {
+    assertThrows(IllegalArgumentException.class, () -> buildAuthorizationHeader(config));
+  }
+
+  private static void assertInvalidSslContext(Configuration config) {
     assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            ElasticsearchClients.createSslContext(
-                Configuration.builder()
-                    .scheme("https")
-                    .truststorePath(invalidFile.toString())
-                    .caCertPath(emptyPem.toString())
-                    .build()));
+        IllegalArgumentException.class, () -> ElasticsearchClients.createSslContext(config));
   }
 
   @Test

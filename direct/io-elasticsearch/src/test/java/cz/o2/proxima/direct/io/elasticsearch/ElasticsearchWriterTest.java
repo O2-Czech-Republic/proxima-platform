@@ -125,24 +125,7 @@ class ElasticsearchWriterTest {
         new ElasticsearchWriter(accessor) {
           @Override
           BulkWriter createBulkWriter(ElasticsearchAccessor accessor) {
-            return new BulkWriter() {
-              @Override
-              public void add(BulkAction action, CommitCallback commit) {
-                actions.add(action);
-                commit.commit(true, null);
-              }
-
-              @Override
-              public void skip(CommitCallback commit) {
-                commit.commit(true, null);
-              }
-
-              @Override
-              public void abort() {}
-
-              @Override
-              public void close() {}
-            };
+            return new RecordingBulkWriter(actions);
           }
         }) {
       long now = System.currentTimeMillis();
@@ -173,24 +156,7 @@ class ElasticsearchWriterTest {
         new ElasticsearchWriter(accessor) {
           @Override
           BulkWriter createBulkWriter(ElasticsearchAccessor accessor) {
-            return new BulkWriter() {
-              @Override
-              public void add(BulkAction action, CommitCallback commit) {
-                actions.add(action);
-                commit.commit(true, null);
-              }
-
-              @Override
-              public void skip(CommitCallback commit) {
-                commit.commit(true, null);
-              }
-
-              @Override
-              public void abort() {}
-
-              @Override
-              public void close() {}
-            };
+            return new RecordingBulkWriter(actions);
           }
         }) {
       long now = System.currentTimeMillis();
@@ -307,42 +273,44 @@ class ElasticsearchWriterTest {
                   "elasticsearch.concurrent-batch-requests", 0,
                   "elasticsearch.max-retries", 0));
 
-      ElasticsearchWriter writer = new ElasticsearchWriter(accessor);
-      long now = System.currentTimeMillis();
+      try (ElasticsearchWriter writer = new ElasticsearchWriter(accessor)) {
+        long now = System.currentTimeMillis();
 
-      // Buffer 1 element, then rollback -> must NOT be flushed to ES
-      AtomicReference<Boolean> discardedCommit = new AtomicReference<>();
-      writer.write(metric.upsert("discarded", now, 1.0f), now, (s, e) -> discardedCommit.set(s));
-      writer.rollback();
-      assertNull(discardedCommit.get());
-      assertEquals(0, payloads.size());
+        // Buffer 1 element, then rollback -> must NOT be flushed to ES
+        AtomicReference<Boolean> discardedCommit = new AtomicReference<>();
+        writer.write(metric.upsert("discarded", now, 1.0f), now, (s, e) -> discardedCommit.set(s));
+        writer.rollback();
+        assertNull(discardedCommit.get());
+        assertEquals(0, payloads.size());
 
-      // Trigger sync flush that fails with HTTP 400 -> CommitCallback receives failure
-      AtomicReference<Pair<Boolean, Throwable>> failedCommit = new AtomicReference<>();
-      writer.write(metric.upsert("k1", now, 1.0f), now, (s, e) -> {});
-      writer.write(metric.upsert("k2", now, 2.0f), now, (s, e) -> failedCommit.set(Pair.of(s, e)));
-      assertNotNull(failedCommit.get());
-      assertFalse(failedCommit.get().getFirst());
-      assertNotNull(failedCommit.get().getSecond());
+        // Trigger sync flush that fails with HTTP 400 -> CommitCallback receives failure
+        AtomicReference<Pair<Boolean, Throwable>> failedCommit = new AtomicReference<>();
+        writer.write(metric.upsert("k1", now, 1.0f), now, (s, e) -> {});
+        writer.write(
+            metric.upsert("k2", now, 2.0f), now, (s, e) -> failedCommit.set(Pair.of(s, e)));
+        assertNotNull(failedCommit.get());
+        assertFalse(failedCommit.get().getFirst());
+        assertNotNull(failedCommit.get().getSecond());
 
-      // Subsequent batch succeeds
-      AtomicReference<Boolean> okCommit = new AtomicReference<>();
-      writer.write(metric.upsert("k3", now, 3.0f), now, (s, e) -> okCommit.set(s));
-      writer.close();
-      // Idempotent second close
-      writer.close();
-      assertEquals(Boolean.TRUE, okCommit.get());
-      assertEquals(2, payloads.size());
-      assertFalse(payloads.get(0).contains("discarded"));
-      assertTrue(payloads.get(1).contains("k3:metric"));
+        // Subsequent batch succeeds
+        AtomicReference<Boolean> okCommit = new AtomicReference<>();
+        writer.write(metric.upsert("k3", now, 3.0f), now, (s, e) -> okCommit.set(s));
+        writer.close();
+        // Idempotent second close
+        writer.close();
+        assertEquals(Boolean.TRUE, okCommit.get());
+        assertEquals(2, payloads.size());
+        assertFalse(payloads.get(0).contains("discarded"));
+        assertTrue(payloads.get(1).contains("k3:metric"));
 
-      // Writing after close throws IllegalStateException
-      assertThrows(
-          IllegalStateException.class,
-          () -> writer.write(metric.upsert("k4", now, 4.0f), now, (s, e) -> {}));
-      assertThrows(
-          IllegalStateException.class,
-          () -> writer.write(event.deleteWildcard("k4", now), now, (s, e) -> {}));
+        // Writing after close throws IllegalStateException
+        StreamElement upsertAfterClose = metric.upsert("k4", now, 4.0f);
+        StreamElement wildcardAfterClose = event.deleteWildcard("k4", now);
+        assertThrows(
+            IllegalStateException.class, () -> writer.write(upsertAfterClose, now, (s, e) -> {}));
+        assertThrows(
+            IllegalStateException.class, () -> writer.write(wildcardAfterClose, now, (s, e) -> {}));
+      }
     } finally {
       server.stop(0);
     }
@@ -386,13 +354,13 @@ class ElasticsearchWriterTest {
     List<Pair<Boolean, Integer>> committed = new ArrayList<>();
 
     // Single in-order success
-    tracker.register(1, record(committed, 1));
+    tracker.register(1, recordCommit(committed, 1));
     tracker.complete(1, true, null);
     assertEquals(List.of(Pair.of(true, 1)), committed);
 
     // Out-of-order completion: 3 fails, 2 succeeds -> 2 must commit true, then 3 commits false!
-    tracker.register(2, record(committed, 2));
-    tracker.register(3, record(committed, 3));
+    tracker.register(2, recordCommit(committed, 2));
+    tracker.register(3, recordCommit(committed, 3));
     tracker.complete(3, false, new RuntimeException("boom"));
     assertEquals(1, committed.size());
     tracker.complete(2, true, null);
@@ -403,13 +371,42 @@ class ElasticsearchWriterTest {
     assertEquals(3, committed.size());
 
     // Abort suppresses subsequent completions
-    tracker.register(4, record(committed, 4));
+    tracker.register(4, recordCommit(committed, 4));
     tracker.abort();
     tracker.complete(4, true, null);
     assertEquals(3, committed.size());
   }
 
-  private static CommitCallback record(List<Pair<Boolean, Integer>> target, int id) {
+  private static final class RecordingBulkWriter implements BulkWriter {
+    private final List<BulkAction> actions;
+
+    private RecordingBulkWriter(List<BulkAction> actions) {
+      this.actions = actions;
+    }
+
+    @Override
+    public void add(BulkAction action, CommitCallback commit) {
+      actions.add(action);
+      commit.commit(true, null);
+    }
+
+    @Override
+    public void skip(CommitCallback commit) {
+      commit.commit(true, null);
+    }
+
+    @Override
+    public void abort() {
+      // No buffered resources to release in recording test stub.
+    }
+
+    @Override
+    public void close() {
+      // No resources to close in recording test stub.
+    }
+  }
+
+  private static CommitCallback recordCommit(List<Pair<Boolean, Integer>> target, int id) {
     return (succ, err) -> target.add(Pair.of(succ, id));
   }
 

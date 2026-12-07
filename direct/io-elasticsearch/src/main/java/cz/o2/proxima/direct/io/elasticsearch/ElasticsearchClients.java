@@ -117,11 +117,11 @@ public final class ElasticsearchClients {
    * @param scheme {@code http} or {@code https}
    * @return list of base endpoint URIs
    */
-  @VisibleForTesting
   static List<URI> parseHosts(String hostnames, String scheme) {
     String normalizedScheme = validateScheme(scheme);
-    Preconditions.checkArgument(
-        hostnames != null && !hostnames.trim().isEmpty(), "Hostnames must not be empty");
+    if (hostnames == null || hostnames.trim().isEmpty()) {
+      throw new IllegalArgumentException("Hostnames must not be empty");
+    }
 
     List<URI> hosts = new ArrayList<>();
     for (String entry : Splitter.on(',').split(hostnames)) {

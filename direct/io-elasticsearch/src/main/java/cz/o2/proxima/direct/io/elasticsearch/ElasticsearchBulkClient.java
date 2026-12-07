@@ -239,97 +239,105 @@ class ElasticsearchBulkClient implements Closeable {
 
     List<BulkAction> remaining = actions;
     int hostStart = Math.floorMod(nextHostIndex.getAndIncrement(), bulkEndpoints.size());
-    int attempt = 0;
-
-    while (true) {
+    for (int attempt = 0; ; attempt++) {
       URI endpoint = bulkEndpoints.get((hostStart + attempt) % bulkEndpoints.size());
-      byte[] payload = encodePayload(remaining);
-      HttpRequest request = buildRequest(endpoint, payload);
-
-      final HttpResponse<String> response;
-      try {
-        response =
-            httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        throw new ElasticsearchBulkException("Bulk request to " + endpoint + " was interrupted", e);
-      } catch (IOException e) {
-        if (attempt < maxRetries) {
-          log.warn(
-              "Bulk request to {} failed on attempt {}/{}: {}",
-              endpoint,
-              attempt + 1,
-              maxRetries + 1,
-              e.getMessage());
-          backoff(attempt);
-          attempt++;
-          continue;
-        }
-        throw new ElasticsearchBulkException(
-            "Bulk request failed after "
-                + (attempt + 1)
-                + " attempts (last host: "
-                + endpoint
-                + ")",
-            e);
-      }
-
-      int status = response.statusCode();
-      String body = response.body() == null ? "" : response.body();
-
-      if (isRetryableStatus(status)) {
-        if (attempt < maxRetries) {
-          log.warn(
-              "Bulk request to {} returned HTTP {} on attempt {}/{}; retrying",
-              endpoint,
-              status,
-              attempt + 1,
-              maxRetries + 1);
-          backoff(attempt);
-          attempt++;
-          continue;
-        }
-        throw new ElasticsearchBulkException(
-            "Bulk request to "
-                + endpoint
-                + " failed with HTTP "
-                + status
-                + " after "
-                + (attempt + 1)
-                + " attempts: "
-                + truncate(body));
-      }
-
-      if (status < 200 || status >= 300) {
-        throw new ElasticsearchBulkException(
-            "Bulk request to " + endpoint + " failed with HTTP " + status + ": " + truncate(body));
-      }
-
-      List<BulkAction> retryableItems = parseAndCheckResponse(body, remaining);
-      if (retryableItems.isEmpty()) {
+      remaining = executeBulkAttempt(endpoint, remaining, attempt);
+      if (remaining.isEmpty()) {
         return;
       }
+      backoff(attempt);
+    }
+  }
 
+  private List<BulkAction> executeBulkAttempt(URI endpoint, List<BulkAction> actions, int attempt)
+      throws ElasticsearchBulkException {
+    HttpResponse<String> response = sendRequest(endpoint, actions, attempt);
+    if (response == null) {
+      return actions;
+    }
+
+    int status = response.statusCode();
+    String body = response.body() == null ? "" : response.body();
+    if (isRetryableStatus(status)) {
+      return handleRetryableHttpStatus(endpoint, actions, status, body, attempt);
+    }
+    if (status < 200 || status >= 300) {
+      throw new ElasticsearchBulkException(
+          "Bulk request to " + endpoint + " failed with HTTP " + status + ": " + truncate(body));
+    }
+    return handleBulkResponse(endpoint, body, actions, attempt);
+  }
+
+  private @Nullable HttpResponse<String> sendRequest(
+      URI endpoint, List<BulkAction> actions, int attempt) throws ElasticsearchBulkException {
+    HttpRequest request = buildRequest(endpoint, encodePayload(actions));
+    try {
+      return httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new ElasticsearchBulkException("Bulk request to " + endpoint + " was interrupted", e);
+    } catch (IOException e) {
       if (attempt < maxRetries) {
         log.warn(
-            "Bulk response from {} had {} retryable item failure(s) on attempt {}/{}; retrying failed items",
+            "Bulk request to {} failed on attempt {}/{}: {}",
             endpoint,
-            retryableItems.size(),
             attempt + 1,
-            maxRetries + 1);
-        remaining = retryableItems;
-        backoff(attempt);
-        attempt++;
-      } else {
-        throw new ElasticsearchBulkException(
-            "Bulk request had "
-                + retryableItems.size()
-                + " retryable item failure(s) remaining after "
-                + (attempt + 1)
-                + " attempts: "
-                + truncate(body));
+            maxRetries + 1,
+            e.getMessage());
+        return null;
       }
+      throw new ElasticsearchBulkException(
+          "Bulk request failed after " + (attempt + 1) + " attempts (last host: " + endpoint + ")",
+          e);
     }
+  }
+
+  private List<BulkAction> handleRetryableHttpStatus(
+      URI endpoint, List<BulkAction> actions, int status, String body, int attempt)
+      throws ElasticsearchBulkException {
+    if (attempt < maxRetries) {
+      log.warn(
+          "Bulk request to {} returned HTTP {} on attempt {}/{}; retrying",
+          endpoint,
+          status,
+          attempt + 1,
+          maxRetries + 1);
+      return actions;
+    }
+    throw new ElasticsearchBulkException(
+        "Bulk request to "
+            + endpoint
+            + " failed with HTTP "
+            + status
+            + " after "
+            + (attempt + 1)
+            + " attempts: "
+            + truncate(body));
+  }
+
+  private List<BulkAction> handleBulkResponse(
+      URI endpoint, String body, List<BulkAction> sentActions, int attempt)
+      throws ElasticsearchBulkException {
+    List<BulkAction> retryableItems = parseAndCheckResponse(body, sentActions);
+    if (retryableItems.isEmpty()) {
+      return List.of();
+    }
+    if (attempt < maxRetries) {
+      log.warn(
+          "Bulk response from {} had {} retryable item failure(s) on attempt {}/{}; retrying failed items",
+          endpoint,
+          retryableItems.size(),
+          attempt + 1,
+          maxRetries + 1);
+      return retryableItems;
+    }
+    throw new ElasticsearchBulkException(
+        "Bulk request had "
+            + retryableItems.size()
+            + " retryable item failure(s) remaining after "
+            + (attempt + 1)
+            + " attempts: "
+            + truncate(body));
   }
 
   private HttpRequest buildRequest(URI endpoint, byte[] payload) {
@@ -359,45 +367,14 @@ class ElasticsearchBulkClient implements Closeable {
 
   private List<BulkAction> parseAndCheckResponse(String body, List<BulkAction> sentActions)
       throws ElasticsearchBulkException {
-    final JsonObject root;
-    try {
-      JsonElement parsed = JsonParser.parseString(body);
-      if (!parsed.isJsonObject()) {
-        throw new ElasticsearchBulkException(
-            "Unexpected non-object Elasticsearch bulk response: " + truncate(body));
-      }
-      root = parsed.getAsJsonObject();
-    } catch (JsonParseException e) {
-      throw new ElasticsearchBulkException(
-          "Failed to parse Elasticsearch bulk response: " + truncate(body), e);
-    }
-
-    if (!root.has("errors") || !root.get("errors").getAsBoolean()) {
+    JsonObject root = parseResponseObject(body);
+    if (!hasBulkErrors(root)) {
       return List.of();
     }
 
     List<BulkAction> retryableActions = new ArrayList<>();
     List<String> permanentErrors = new ArrayList<>();
-
-    if (root.has("items") && root.get("items").isJsonArray()) {
-      JsonArray items = root.getAsJsonArray("items");
-      for (int i = 0; i < items.size(); i++) {
-        JsonElement itemEl = items.get(i);
-        if (!itemEl.isJsonObject()) {
-          continue;
-        }
-        JsonObject opObj = extractOperationResult(itemEl.getAsJsonObject());
-        if (opObj == null || !opObj.has("error")) {
-          continue;
-        }
-        int itemStatus = opObj.has("status") ? opObj.get("status").getAsInt() : 0;
-        if (isRetryableStatus(itemStatus) && i < sentActions.size()) {
-          retryableActions.add(sentActions.get(i));
-        } else {
-          permanentErrors.add(formatItemError(opObj, itemStatus));
-        }
-      }
-    }
+    collectItemFailures(root, sentActions, retryableActions, permanentErrors);
 
     if (!permanentErrors.isEmpty()) {
       String summary =
@@ -418,6 +395,60 @@ class ElasticsearchBulkClient implements Closeable {
     throw new ElasticsearchBulkException(
         "Elasticsearch bulk response reported errors=true without item error details: "
             + truncate(body));
+  }
+
+  private static JsonObject parseResponseObject(String body) throws ElasticsearchBulkException {
+    try {
+      JsonElement parsed = JsonParser.parseString(body);
+      if (!parsed.isJsonObject()) {
+        throw new ElasticsearchBulkException(
+            "Unexpected non-object Elasticsearch bulk response: " + truncate(body));
+      }
+      return parsed.getAsJsonObject();
+    } catch (JsonParseException e) {
+      throw new ElasticsearchBulkException(
+          "Failed to parse Elasticsearch bulk response: " + truncate(body), e);
+    }
+  }
+
+  private static boolean hasBulkErrors(JsonObject root) {
+    return root.has("errors") && root.get("errors").getAsBoolean();
+  }
+
+  private static void collectItemFailures(
+      JsonObject root,
+      List<BulkAction> sentActions,
+      List<BulkAction> retryableActions,
+      List<String> permanentErrors) {
+    JsonElement itemsEl = root.get("items");
+    if (itemsEl == null || !itemsEl.isJsonArray()) {
+      return;
+    }
+    JsonArray items = itemsEl.getAsJsonArray();
+    for (int i = 0; i < items.size(); i++) {
+      inspectBulkItem(items.get(i), i, sentActions, retryableActions, permanentErrors);
+    }
+  }
+
+  private static void inspectBulkItem(
+      JsonElement itemEl,
+      int index,
+      List<BulkAction> sentActions,
+      List<BulkAction> retryableActions,
+      List<String> permanentErrors) {
+    if (!itemEl.isJsonObject()) {
+      return;
+    }
+    JsonObject opObj = extractOperationResult(itemEl.getAsJsonObject());
+    if (opObj == null || !opObj.has("error")) {
+      return;
+    }
+    int itemStatus = opObj.has("status") ? opObj.get("status").getAsInt() : 0;
+    if (isRetryableStatus(itemStatus) && index < sentActions.size()) {
+      retryableActions.add(sentActions.get(index));
+    } else {
+      permanentErrors.add(formatItemError(opObj, itemStatus));
+    }
   }
 
   private static @Nullable JsonObject extractOperationResult(JsonObject item) {

@@ -59,11 +59,7 @@ class ElasticsearchAccessorTest {
 
   @Test
   void testConfigurationDefault() {
-    ElasticsearchAccessor accessor =
-        new ElasticsearchAccessor(
-            repository.getEntity("test"),
-            URI.create("elastic://example.com/my_index"),
-            Collections.emptyMap());
+    ElasticsearchAccessor accessor = createAccessor(Collections.emptyMap());
     assertEquals(DEFAULT_SCHEME, accessor.getScheme());
     assertEquals(DEFAULT_CONNECT_TIMEOUT_MS, accessor.getConnectTimeoutMs());
     assertEquals(DEFAULT_CONNECTION_REQUEST_MS, accessor.getConnectionRequestTimeoutMs());
@@ -74,6 +70,15 @@ class ElasticsearchAccessorTest {
     assertEquals(0, accessor.getFlushIntervalMs());
     assertEquals(Optional.empty(), accessor.getFlushInterval());
     assertEquals("my_index", accessor.getIndexName());
+    assertEquals(DEFAULT_MAX_RETRIES, accessor.getMaxRetries());
+    assertEquals(DEFAULT_RETRY_INITIAL_DELAY_MS, accessor.getRetryInitialDelayMs());
+    assertEquals(DEFAULT_RETRY_MAX_DELAY_MS, accessor.getRetryMaxDelayMs());
+    assertTrue(accessor.getDocumentFormatter() instanceof DocumentFormatter.Default);
+  }
+
+  @Test
+  void testSecurityAndWriteDefaults() {
+    ElasticsearchAccessor accessor = createAccessor(Collections.emptyMap());
     assertEquals(DEFAULT_KEYSTORE_TYPE, accessor.getKeystoreType());
     assertEquals(DEFAULT_KEYSTORE_TYPE, accessor.getTruststoreType());
     assertEquals("", accessor.getKeystorePassword());
@@ -87,10 +92,6 @@ class ElasticsearchAccessorTest {
     assertEquals("", accessor.getBearerToken());
     assertEquals(OpType.INDEX, accessor.getOpType());
     assertEquals("", accessor.getPipeline());
-    assertEquals(DEFAULT_MAX_RETRIES, accessor.getMaxRetries());
-    assertEquals(DEFAULT_RETRY_INITIAL_DELAY_MS, accessor.getRetryInitialDelayMs());
-    assertEquals(DEFAULT_RETRY_MAX_DELAY_MS, accessor.getRetryMaxDelayMs());
-    assertTrue(accessor.getDocumentFormatter() instanceof DocumentFormatter.Default);
 
     DirectDataOperator direct = repository.getOrCreateOperator(DirectDataOperator.class);
     assertTrue(accessor.getCommitLogReader(direct.getContext()).isEmpty());
@@ -106,9 +107,7 @@ class ElasticsearchAccessorTest {
             .put("elasticsearch.pipeline", "my-pipeline")
             .put("elasticsearch.flush-interval-ms", 1500)
             .build();
-    ElasticsearchAccessor accessor =
-        new ElasticsearchAccessor(
-            repository.getEntity("test"), URI.create("elastic://example.com/my_index"), cfg);
+    ElasticsearchAccessor accessor = createAccessor(cfg);
 
     ElasticsearchAccessor cloned = TestUtils.assertSerializable(accessor);
     assertEquals(accessor.getUri(), cloned.getUri());
@@ -145,9 +144,7 @@ class ElasticsearchAccessorTest {
             .put("elasticsearch.retry-max-delay-ms", 5000)
             .build();
 
-    ElasticsearchAccessor accessor =
-        new ElasticsearchAccessor(
-            repository.getEntity("test"), URI.create("elastic://example.com/my_index"), cfg);
+    ElasticsearchAccessor accessor = createAccessor(cfg);
     assertEquals("https", accessor.getScheme());
     assertEquals(10, accessor.getConnectTimeoutMs());
     assertEquals(20, accessor.getConnectionRequestTimeoutMs());
@@ -175,61 +172,30 @@ class ElasticsearchAccessorTest {
 
   @Test
   void testConfigurationValidation() {
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.scheme", "ftp")));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.op-type", "update")));
+    assertInvalidConfig(Map.of("elasticsearch.scheme", "ftp"));
+    assertInvalidConfig(Map.of("elasticsearch.op-type", "update"));
     assertThrows(IllegalArgumentException.class, () -> OpType.parse(null));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.connect-timeout-ms", 0)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.connection-request-timeout-ms", 0)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.socket-timeout-ms", -1)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.concurrent-batch-requests", -1)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.batch-size", 0)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.bulk-size-mb", 0)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.flush-interval-ms", -1)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.max-retries", -1)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> createAccessor(Map.of("elasticsearch.retry-initial-delay-ms", -1)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            createAccessor(
-                Map.of(
-                    "elasticsearch.retry-initial-delay-ms", 500,
-                    "elasticsearch.retry-max-delay-ms", 100)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            createAccessor(
-                Map.of(
-                    "elasticsearch.truststore-path", "/opt/trust.p12",
-                    "elasticsearch.ca-cert-path", "/opt/ca.crt")));
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            createAccessor(
-                Map.of(
-                    "elasticsearch.api-key", "abc",
-                    "elasticsearch.bearer-token", "def")));
+    assertInvalidConfig(Map.of("elasticsearch.connect-timeout-ms", 0));
+    assertInvalidConfig(Map.of("elasticsearch.connection-request-timeout-ms", 0));
+    assertInvalidConfig(Map.of("elasticsearch.socket-timeout-ms", -1));
+    assertInvalidConfig(Map.of("elasticsearch.concurrent-batch-requests", -1));
+    assertInvalidConfig(Map.of("elasticsearch.batch-size", 0));
+    assertInvalidConfig(Map.of("elasticsearch.bulk-size-mb", 0));
+    assertInvalidConfig(Map.of("elasticsearch.flush-interval-ms", -1));
+    assertInvalidConfig(Map.of("elasticsearch.max-retries", -1));
+    assertInvalidConfig(Map.of("elasticsearch.retry-initial-delay-ms", -1));
+    assertInvalidConfig(
+        Map.of(
+            "elasticsearch.retry-initial-delay-ms", 500,
+            "elasticsearch.retry-max-delay-ms", 100));
+    assertInvalidConfig(
+        Map.of(
+            "elasticsearch.truststore-path", "/opt/trust.p12",
+            "elasticsearch.ca-cert-path", "/opt/ca.crt"));
+    assertInvalidConfig(
+        Map.of(
+            "elasticsearch.api-key", "abc",
+            "elasticsearch.bearer-token", "def"));
   }
 
   @Test
@@ -238,10 +204,10 @@ class ElasticsearchAccessorTest {
         "my_index", parseIndexName(URI.create("elastic://example.com:9093/my_index/?query=2")));
     assertEquals("my_index", parseIndexName(URI.create("elastic://example.com/my_index")));
     assertEquals("my_index", parseIndexName(URI.create("elastic://example.com/my_index/")));
-    assertThrows(
-        IllegalArgumentException.class, () -> parseIndexName(URI.create("elastic://example.com/")));
-    assertThrows(
-        IllegalArgumentException.class, () -> parseIndexName(URI.create("elastic://example.com")));
+    URI trailingSlash = URI.create("elastic://example.com/");
+    URI missingPath = URI.create("elastic://example.com");
+    assertThrows(IllegalArgumentException.class, () -> parseIndexName(trailingSlash));
+    assertThrows(IllegalArgumentException.class, () -> parseIndexName(missingPath));
   }
 
   @Test
@@ -253,6 +219,10 @@ class ElasticsearchAccessorTest {
             URI.create("other://example.com/my_index"),
             Collections.emptyMap());
     assertTrue(accessor.getWriter(direct.getContext()).isEmpty());
+  }
+
+  private void assertInvalidConfig(Map<String, Object> cfg) {
+    assertThrows(IllegalArgumentException.class, () -> createAccessor(cfg));
   }
 
   private ElasticsearchAccessor createAccessor(Map<String, Object> cfg) {

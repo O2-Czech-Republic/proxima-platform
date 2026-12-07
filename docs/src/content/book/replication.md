@@ -43,8 +43,8 @@ attributeFamilies {
 
 `ReplicationController` automatically adapts its commit-log observation strategy to the target writer type:
 
-- **Online replicas** (`OnlineAttributeWriter`, e.g., Cassandra, HBase, Bigtable, Elasticsearch, JDBC): Each element is written asynchronously via `writer.write(element, callback)` and confirmed (`context.confirm()`) individually once persisted.
-- **Bulk replicas** (`BulkAttributeWriter`, e.g., GCS, S3, HDFS/Hadoop): Observed via `observeBulk(...)`. Elements are buffered into time-windowed files and flushed when the commit-log watermark advances past each window + allowed lateness. On consumer rebalance (`onRepartition`), `writer.rollback()` discards uncommitted local buffers so partitions resume cleanly from the last committed offset.
+- **Online replicas** (`OnlineAttributeWriter`, e.g., Cassandra, HBase, Bigtable, JDBC): Each element is written asynchronously via `writer.write(element, callback)` and confirmed (`context.confirm()`) individually once persisted.
+- **Bulk replicas** (`BulkAttributeWriter`, e.g., GCS, S3, HDFS/Hadoop, Elasticsearch): Observed via `observeBulk(...)`. Elements are buffered into batches (or time-windowed files for blob stores) and flushed asynchronously. On consumer rebalance (`onRepartition`), `writer.rollback()` discards uncommitted local buffers so partitions resume cleanly from the last committed offset.
 
 Transient write failures are retried automatically using a Failsafe exponential backoff `RetryPolicy` (default: up to 3 retries with 3s–20s backoff). On unrecoverable errors, `ReplicationController` fails fast so an orchestrator (such as Kubernetes) can restart the worker safely without silently dropping data.
 

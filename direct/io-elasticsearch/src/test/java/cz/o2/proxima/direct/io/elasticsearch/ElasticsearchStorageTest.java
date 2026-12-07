@@ -13,26 +13,21 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+package cz.o2.proxima.direct.io.elasticsearch;
 
-plugins {
-  id 'cz.o2.proxima.java-conventions'
-}
+import static cz.o2.proxima.core.storage.internal.AbstractDataAccessorFactory.Accept;
+import static org.junit.jupiter.api.Assertions.*;
 
-dependencies {
-  intoShadow 'org.elasticsearch.client:elasticsearch-rest-high-level-client:7.17.2'
-}
+import java.net.URI;
+import org.junit.jupiter.api.Test;
 
-description = 'cz.o2.proxima:proxima-direct-io-elasticsearch-shade'
+class ElasticsearchStorageTest {
 
-enableShadowJar(project)
-
-updateModulePath(project)
-
-shadowJar {
-  ["com.google.gson", "org.apache.commons", "org.apache.http", "org.elasticsearch",
-   "com.fasterxml", "org.joda.time", "com.tdunning"].each {
-
-    relocate it, "cz.o2.proxima.elasticsearch.shaded.${it}"
+  @Test
+  void testAccept() {
+    ElasticsearchStorage storage = new ElasticsearchStorage();
+    assertEquals(Accept.ACCEPT, storage.accepts(URI.create("elastic://asdas")));
+    assertEquals(Accept.ACCEPT, storage.accepts(URI.create("elasticsearch://asdas")));
+    assertEquals(Accept.REJECT, storage.accepts(URI.create("es://asdas")));
   }
-  exclude "module-info.*"
 }
